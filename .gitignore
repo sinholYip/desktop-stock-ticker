@@ -4,11 +4,10 @@ __pycache__/
 *.py[cod]
 *$py.class
 
-# PyInstaller 构建产物
+# PyInstaller 临时构建目录
 build/
 dist/
 *.spec
-*.exe
 
 # 本地个人自选与窗口状态配置
 config.json
