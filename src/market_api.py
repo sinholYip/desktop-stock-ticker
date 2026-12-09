@@ -1,10 +1,10 @@
 from __future__ import annotations
 
+import bisect
 import gzip
 import http.client
 import json
 import re
-import ssl
 import threading
 import time
 import urllib.parse
@@ -44,7 +44,7 @@ THS_HEADERS = {
 SEARCH_TOKEN = "D43BF722C8E33BDC906FB84D85E326E8"
 SSE_SECID = "1.000001"
 
-_THS_BOARD_CACHE: list[tuple[str, str, str]] = []  # (code, name, kind: '行业板块'|'概念板块')
+_THS_BOARD_CACHE: list[tuple[str, str, str, str]] = []  # (code, name, kind, initials)
 _THS_BOARD_LOCK = threading.Lock()
 _THS_GN_CODE_MAP: dict[str, str] = {}  # 30xxxx -> 88xxxx
 _RESOLVED_TCODE_MAP: dict[str, str] = {}  # secid -> confirmed tencent code
@@ -55,8 +55,53 @@ _FETCH_POOL_LOCK = threading.Lock()
 
 # 线程本地 HTTPS/HTTP Keep-Alive 连接缓存
 _TLS_LOCAL = threading.local()
-_SSL_CONTEXT = ssl.create_default_context()
 _HAS_SYSTEM_PROXY: bool | None = None
+
+# GB2312 一级汉字拼音首字母区位边界表（零外部依赖实现中文首字母缩写搜索）
+_GBK_PINYIN_BOUNDS: tuple[tuple[int, str], ...] = (
+    (0xB0A1, "a"), (0xB0C5, "b"), (0xB2C1, "c"), (0xB4EE, "d"),
+    (0xB6EA, "e"), (0xB7A2, "f"), (0xB8C1, "g"), (0xB9FE, "h"),
+    (0xBBF7, "j"), (0xBFA6, "k"), (0xC0AC, "l"), (0xC2E8, "m"),
+    (0xC4C3, "n"), (0xC5B6, "o"), (0xC5BE, "p"), (0xC6DA, "q"),
+    (0xC8BB, "r"), (0xC8F6, "s"), (0xCBFA, "t"), (0xCDDA, "w"),
+    (0xCEF4, "x"), (0xD1B9, "y"), (0xD4D1, "z"),
+)
+_GBK_PINYIN_CODES = [c for c, _ in _GBK_PINYIN_BOUNDS]
+_GBK_PINYIN_LETTERS = [ch for _, ch in _GBK_PINYIN_BOUNDS]
+# 常见财经多音字/二级字首字母修正
+_FINANCE_PINYIN_OVERRIDES: dict[str, str] = {
+    "行": "h", "长": "c", "重": "c", "藏": "z", "厦": "x",
+    "乐": "l", "调": "t", "晟": "s", "锂": "l", "钠": "n",
+    "钴": "g", "硅": "g", "光伏": "g", "钼": "m", "钛": "t",
+    "镓": "j", "锗": "z", "钨": "w", "镍": "n", "锑": "t",
+    "铟": "y", "锆": "g", "铂": "b", "钯": "b", "铑": "l",
+    "医药": "y", "鑫": "x", "昱": "y", "泓": "h", "睿": "r",
+    "炜": "w", "昊": "h", "宸": "c", "晖": "h", "祺": "q",
+}
+
+
+def _pinyin_initials(text: str) -> str:
+    """将中英文混合名称转为拼音首字母+数字/英文缩写，例如 '科创50' -> 'kc50'，'银行' -> 'yh'"""
+    out: list[str] = []
+    for ch in text:
+        if ch.isascii():
+            if ch.isalnum():
+                out.append(ch.lower())
+            continue
+        if ch in _FINANCE_PINYIN_OVERRIDES:
+            out.append(_FINANCE_PINYIN_OVERRIDES[ch])
+            continue
+        try:
+            b = ch.encode("gbk")
+        except UnicodeEncodeError:
+            continue
+        if len(b) == 2:
+            code = (b[0] << 8) | b[1]
+            if 0xB0A1 <= code <= 0xD7F9:
+                idx = bisect.bisect_right(_GBK_PINYIN_CODES, code) - 1
+                if idx >= 0:
+                    out.append(_GBK_PINYIN_LETTERS[idx])
+    return "".join(out)
 
 # 昨日两市累计成交额曲线缓存（同一自然日内不变，无需每 5 秒重复解析）
 _YEST_TURNOVER_CACHE: dict[str, object] = {
@@ -101,7 +146,8 @@ def _get_conn(scheme: str, host: str, port: int, timeout: float) -> http.client.
                 pass
         return conn
     if scheme == "https":
-        conn = http.client.HTTPSConnection(host, port, timeout=timeout, context=_SSL_CONTEXT)
+        # 不传入自定义 ssl.create_default_context()，使用标准默认 HTTPS 上下文以兼容东方财富等站点的 TLS 校验
+        conn = http.client.HTTPSConnection(host, port, timeout=timeout)
     else:
         conn = http.client.HTTPConnection(host, port, timeout=timeout)
     conns[key] = conn
@@ -640,8 +686,8 @@ def _fetch_eastmoney_trend(
         return None
 
 
-def _load_ths_boards() -> list[tuple[str, str, str]]:
-    """并发拉取并缓存同花顺全量行业板块(140+)与概念板块(360+)"""
+def _load_ths_boards() -> list[tuple[str, str, str, str]]:
+    """并发拉取并缓存同花顺全量行业板块(140+)与概念板块(360+)，附带拼音首字母索引"""
     global _THS_BOARD_CACHE
     if _THS_BOARD_CACHE:
         return _THS_BOARD_CACHE
@@ -665,14 +711,14 @@ def _load_ths_boards() -> list[tuple[str, str, str]]:
         pool = _get_pool()
         f_hy = pool.submit(_fetch_page, "thshy", "行业板块")
         f_gn = pool.submit(_fetch_page, "gn", "概念板块")
-        boards: list[tuple[str, str, str]] = []
+        boards: list[tuple[str, str, str, str]] = []
         seen: set[tuple[str, str]] = set()
         for fut in (f_hy, f_gn):
             for code, clean_name, kind in fut.result():
                 if (code, kind) in seen:
                     continue
                 seen.add((code, kind))
-                boards.append((code, clean_name, kind))
+                boards.append((code, clean_name, kind, _pinyin_initials(clean_name)))
         if boards:
             _THS_BOARD_CACHE = boards
         return _THS_BOARD_CACHE
@@ -1349,67 +1395,201 @@ def fetch_dashboard_data(
     return results, turnover_out
 
 
-def search_stocks(keyword: str, limit: int = 12) -> list[SearchResult]:
+def _fetch_tencent_smartbox(kw: str) -> list[tuple[SearchResult, str]]:
+    """调用腾讯财经 Smartbox 搜索接口（支持代码、名称、拼音首字母缩写、ETF、指数、港美股）"""
+    url = f"https://smartbox.gtimg.cn/s3/?v=2&q={urllib.parse.quote(kw)}&t=all"
+    try:
+        raw = _http_get_text(url, headers=HEADERS, encoding="utf-8", timeout=4.0, retries=1)
+    except Exception:
+        return []
+    q1 = raw.find('"')
+    q2 = raw.rfind('"')
+    if q1 < 0 or q2 <= q1:
+        return []
+    body = raw[q1 + 1 : q2].strip()
+    if not body or body == "N":
+        return []
+
+    items: list[tuple[SearchResult, str]] = []
+    for entry in body.split("^"):
+        parts = entry.split("~")
+        if len(parts) < 5:
+            continue
+        mkt_raw, code_raw, name_raw, py_raw, kind_raw = (
+            parts[0].lower(),
+            parts[1],
+            parts[2],
+            parts[3].lower(),
+            parts[4].upper(),
+        )
+        try:
+            name = name_raw.encode("utf-8").decode("unicode_escape")
+        except Exception:
+            name = name_raw
+
+        secid = ""
+        code = code_raw
+        market = "A"
+        type_name = kind_raw
+
+        if mkt_raw == "sh":
+            secid = f"1.{code}"
+            if kind_raw in ("ETF", "LOF", "JJ"):
+                market, type_name = "基", kind_raw
+            elif kind_raw == "ZS":
+                market, type_name = "指", "指数"
+            else:
+                market, type_name = "A", "沪A"
+        elif mkt_raw == "sz":
+            secid = f"0.{code}"
+            if kind_raw in ("ETF", "LOF", "JJ"):
+                market, type_name = "基", kind_raw
+            elif kind_raw == "ZS":
+                market, type_name = "指", "指数"
+            else:
+                market, type_name = "A", "深A"
+        elif mkt_raw == "bj":
+            secid = f"0.{code}"
+            market, type_name = "A", "北A"
+        elif mkt_raw == "hk":
+            secid = f"116.{code}"
+            market = "港"
+            type_name = "港股ETF" if kind_raw in ("ETF", "JJ") else "港股"
+        elif mkt_raw == "us":
+            # 过滤粉单/OTC (.ps)，保留主流纳斯达克/纽交所/美交所
+            c_up = code_raw.upper()
+            if c_up.endswith(".PS"):
+                continue
+            if "." in c_up:
+                base, sfx = c_up.rsplit(".", 1)
+                prefix = {"OQ": "105", "N": "106", "AM": "107"}.get(sfx, "105")
+                code = base
+                secid = f"{prefix}.{base}"
+                _RESOLVED_TCODE_MAP[secid] = f"us{base}.{sfx}"
+            else:
+                code = c_up
+                secid = f"105.{c_up}"
+            market, type_name = "美", "美股"
+        else:
+            continue
+
+        if kind_raw in ("ZQ", "QZ", "QH", "HG"):  # 跳过债券/权证/期货/回购
+            continue
+
+        items.append(
+            (
+                SearchResult(
+                    secid=secid,
+                    code=code,
+                    name=name,
+                    market=market,
+                    type_name=type_name,
+                ),
+                py_raw,
+            )
+        )
+    return items
+
+
+def search_stocks(keyword: str, limit: int = 15) -> list[SearchResult]:
     kw = keyword.strip()
     if not kw:
         return []
     kw_lower = kw.lower()
 
     pool = _get_pool()
-    # 并发拉取同花顺板块列表与东方财富搜索建议，首次搜索响应提速一倍
+    # 三引擎并发：同花顺行业/概念板块（含首字母缩写） + 腾讯 Smartbox + 东方财富 Suggest
     f_boards = pool.submit(_load_ths_boards)
+    f_tx = pool.submit(_fetch_tencent_smartbox, kw)
 
-    url = (
+    em_url = (
         "https://searchapi.eastmoney.com/api/suggest/get"
         f"?input={urllib.parse.quote(kw)}"
-        f"&type=14&token={SEARCH_TOKEN}&count={limit}"
+        f"&type=14&token={SEARCH_TOKEN}&count={max(limit, 15)}"
     )
 
     def _fetch_em_suggest() -> list[dict]:
         try:
-            payload = _http_get_json(url, headers=EM_HEADERS, timeout=5.0, retries=1)
+            payload = _http_get_json(em_url, headers=EM_HEADERS, timeout=4.5, retries=1)
             return (payload.get("QuotationCodeTable") or {}).get("Data") or []
         except Exception:
             return []
 
     f_em = pool.submit(_fetch_em_suggest)
     boards = f_boards.result()
-    rows = f_em.result()
+    tx_items = f_tx.result()
+    em_rows = f_em.result()
 
-    results: list[SearchResult] = []
-    seen: set[str] = set()
-
-    # 1. 优先匹配同花顺行业板块 & 概念板块
+    # 1. 匹配同花顺行业/概念板块（支持中文名、6位代码、拼音首字母缩写）
     exact_boards: list[tuple[str, str, str]] = []
+    prefix_boards: list[tuple[str, str, str]] = []
     partial_boards: list[tuple[str, str, str]] = []
-    for b_code, b_name, b_kind in boards:
+    for b_code, b_name, b_kind, b_init in boards:
         nl = b_name.lower()
-        if nl == kw_lower or b_code == kw:
+        if nl == kw_lower or b_code == kw or (b_init and b_init == kw_lower):
             exact_boards.append((b_code, b_name, b_kind))
-        elif kw_lower in nl or kw in b_code:
+        elif (b_init and b_init.startswith(kw_lower)) or nl.startswith(kw_lower):
+            prefix_boards.append((b_code, b_name, b_kind))
+        elif kw_lower in nl or kw in b_code or (len(kw_lower) >= 2 and b_init and kw_lower in b_init):
             partial_boards.append((b_code, b_name, b_kind))
 
-    matched_boards = exact_boards + sorted(
-        partial_boards, key=lambda x: (0 if x[2] == "行业板块" else 1, len(x[1]))
+    def _board_sort_key(item: tuple[str, str, str]) -> tuple[int, int]:
+        return (0 if item[2] == "行业板块" else 1, len(item[1]))
+
+    matched_boards = (
+        sorted(exact_boards, key=_board_sort_key)
+        + sorted(prefix_boards, key=_board_sort_key)
+        + sorted(partial_boards, key=_board_sort_key)
     )
-    for b_code, b_name, b_kind in matched_boards[:6]:
+
+    # 2. 合并腾讯 Smartbox 与东方财富结果（按相关性打分，确保精确代码/名称/首字母如 kc50/588710 排最前）
+    candidates: list[tuple[int, int, SearchResult]] = []
+    seen: set[str] = set()
+    seq = 0
+
+    def _add_candidate(res: SearchResult, py: str = "", source_rank: int = 0) -> None:
+        nonlocal seq
+        if not res.secid or res.secid in seen:
+            return
+        seen.add(res.secid)
+        code_l = res.code.lower()
+        name_l = res.name.lower()
+        py_l = py.lower() if py else _pinyin_initials(res.name)
+
+        if code_l == kw_lower or name_l == kw_lower or (py_l and py_l == kw_lower):
+            score = 0  # 精确命中代码 / 名称 / 完整缩写（如 588710、kc50->科创50、gzmt->贵州茅台）
+        elif code_l.startswith(kw_lower) or name_l.startswith(kw_lower) or (py_l and py_l.startswith(kw_lower)):
+            score = 1  # 前缀命中（如 kc50 -> 科创50ETF华夏）
+        else:
+            score = 2  # 包含命中
+
+        # 板块若非精确命中，排在精确/前缀股票ETF之后以免挤占常规标的
+        if res.market == "板" and score > 0:
+            score = 2
+        candidates.append((score * 10 + source_rank, seq, res))
+        seq += 1
+
+    # 先加入精确/前缀命中的板块（最多 4 个，避免占满列表）
+    for b_code, b_name, b_kind in matched_boards[:4]:
         sid = f"ths.{b_code}" if b_kind == "行业板块" else f"ths_gn.{b_code}"
-        if sid in seen:
-            continue
-        seen.add(sid)
-        results.append(
+        _add_candidate(
             SearchResult(
                 secid=sid,
                 code=b_code,
                 name=b_name,
                 market="板",
                 type_name=b_kind,
-            )
+            ),
+            source_rank=1,
         )
 
-    # 2. 合并 A股 / ETF / 指数 / 港股 / 美股
+    # 腾讯 Smartbox 结果（对中文缩写、ETF、指数、A/港/美股匹配质量极高）
+    for res, py in tx_items:
+        _add_candidate(res, py=py, source_rank=0)
+
+    # 东方财富 Suggest 结果（补充北交所、更多 ETF / 基金 / 指数 / 美股）
     allowed_classify = {"AStock", "UsStock", "HK", "Index", "Fund", "ETF"}
-    for row in rows:
+    for row in em_rows:
         quote_id = row.get("QuoteID") or ""
         if not quote_id or quote_id in seen:
             continue
@@ -1418,16 +1598,16 @@ def search_stocks(keyword: str, limit: int = 12) -> list[SearchResult]:
         if classify and classify not in allowed_classify:
             if not any(k in type_name for k in ("沪", "深", "北", "港", "美", "指数", "ETF", "基金")):
                 continue
-        seen.add(quote_id)
-        results.append(
-            SearchResult(
-                secid=quote_id,
-                code=row.get("Code") or "",
-                name=row.get("Name") or "",
-                market=infer_market_tag(quote_id, type_name),
-                type_name=type_name or classify,
-            )
+        if "债" in type_name or "回购" in type_name:
+            continue
+        res = SearchResult(
+            secid=quote_id,
+            code=row.get("Code") or "",
+            name=row.get("Name") or "",
+            market=infer_market_tag(quote_id, type_name),
+            type_name=type_name or classify,
         )
-        if len(results) >= limit:
-            break
-    return results
+        _add_candidate(res, py=(row.get("PinYin") or ""), source_rank=2)
+
+    candidates.sort(key=lambda x: (x[0], x[1]))
+    return [res for _, _, res in candidates[:limit]]

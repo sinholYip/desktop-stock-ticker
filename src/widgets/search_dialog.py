@@ -42,7 +42,7 @@ class _SearchWorker(QThread):
         self._keyword = keyword
 
     def run(self) -> None:
-        results = search_stocks(self._keyword, limit=12)
+        results = search_stocks(self._keyword, limit=15)
         self.finished_with_results.emit(self._req_id, results)
 
 
@@ -121,7 +121,7 @@ class SearchStockDialog(QDialog):
 
         # 搜索输入框
         self.input_edit = QLineEdit(card)
-        self.input_edit.setPlaceholderText("搜板块或标的：半导体 / 人工智能 / 茅台 / 00700 / NVDA")
+        self.input_edit.setPlaceholderText("搜名称/代码/首字母：kc50 / 588710 / bdt / 茅台 / NVDA")
         self.input_edit.setClearButtonEnabled(True)
         self.input_edit.setFixedHeight(34)
         self.input_edit.setStyleSheet(
