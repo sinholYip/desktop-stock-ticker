@@ -5,6 +5,7 @@ import gzip
 import http.client
 import json
 import re
+import ssl
 import threading
 import time
 import urllib.parse
@@ -53,9 +54,25 @@ _RESOLVED_TCODE_MAP: dict[str, str] = {}  # secid -> confirmed tencent code
 _FETCH_POOL: ThreadPoolExecutor | None = None
 _FETCH_POOL_LOCK = threading.Lock()
 
-# 线程本地 HTTPS/HTTP Keep-Alive 连接缓存
+# 线程本地 HTTPS/HTTP Keep-Alive 连接缓存 + 懒加载全局标准 ALPN SSL 上下文
 _TLS_LOCAL = threading.local()
 _HAS_SYSTEM_PROXY: bool | None = None
+_SSL_CONTEXT: ssl.SSLContext | None = None
+_SSL_CONTEXT_LOCK = threading.Lock()
+
+
+def _get_ssl_context() -> ssl.SSLContext:
+    """懒加载并复用带 ALPN(http/1.1) 的标准 HTTPS 上下文：仅首次加载系统根证书，兼顾东财兼容性与新建连接速度。"""
+    global _SSL_CONTEXT
+    if _SSL_CONTEXT is None:
+        with _SSL_CONTEXT_LOCK:
+            if _SSL_CONTEXT is None:
+                ctx = ssl._create_default_https_context()
+                ctx.set_alpn_protocols(["http/1.1"])
+                if ctx.post_handshake_auth is not None:
+                    ctx.post_handshake_auth = True
+                _SSL_CONTEXT = ctx
+    return _SSL_CONTEXT
 
 # GB2312 一级汉字拼音首字母区位边界表（零外部依赖实现中文首字母缩写搜索）
 _GBK_PINYIN_BOUNDS: tuple[tuple[int, str], ...] = (
@@ -146,8 +163,7 @@ def _get_conn(scheme: str, host: str, port: int, timeout: float) -> http.client.
                 pass
         return conn
     if scheme == "https":
-        # 不传入自定义 ssl.create_default_context()，使用标准默认 HTTPS 上下文以兼容东方财富等站点的 TLS 校验
-        conn = http.client.HTTPSConnection(host, port, timeout=timeout)
+        conn = http.client.HTTPSConnection(host, port, timeout=timeout, context=_get_ssl_context())
     else:
         conn = http.client.HTTPConnection(host, port, timeout=timeout)
     conns[key] = conn
