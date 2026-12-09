@@ -8,6 +8,7 @@ __pycache__/
 build/
 dist/
 *.spec
+!packaging/kanpan.spec
 
 # 本地个人自选与窗口状态配置
 config.json

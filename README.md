@@ -26,9 +26,25 @@
   - **透明度调节**：`Ctrl + 滚轮` 快速调节窗口透明度（30% ~ 100%）。
   - **摸鱼伪装灰调**：右键菜单可开启低饱和灰调，鼠标移入窗口再恢复红绿走势色。
 
-## 直接使用（免安装）
+## 直接使用（安装版 / 绿色版）
 
-直接下载本仓库根目录中的 **`看盘小助手.exe`** 双击即可无黑框运行（自选列表与窗口设置会自动保存在 `.exe` 同级目录的 `config.json` 中）。
+直接下载仓库根目录中的安装包即可使用，零解压秒开：
+
+- **标准安装版（推荐）**：双击根目录 **`看盘小助手_Setup.exe`** 一键安装（免管理员权限，支持创建桌面快捷方式与开机自启）。
+- **绿色免安装版**：解压根目录 **`看盘小助手-绿色免安装版.zip`** 后，直接双击里面的 **`看盘小助手.exe`**（配置保存在同目录 `config.json` 中）。
+
+## 目录结构
+
+```text
+看盘小助手/
+├── 看盘小助手_Setup.exe          # Windows 安装包（推荐）
+├── 看盘小助手-绿色免安装版.zip    # 绿色便携压缩包
+├── 启动看盘小助手.bat             # 本地源码一键启动
+├── requirements.txt              # Python 依赖
+├── src/                          # 核心源码（app / config / main_window / market_api / widgets）
+├── packaging/                    # 打包工程（build_exe.bat / kanpan.spec / installer.iss）
+└── assets/                       # 图标与预览图资源
+```
 
 ## 本地源码运行
 
@@ -37,16 +53,16 @@
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\pip.exe install -r requirements.txt
-.\.venv\Scripts\python.exe app.py
+.\.venv\Scripts\python.exe src\app.py
 ```
 
-或直接双击 `启动看盘小助手.bat` 无黑框启动。
+或直接双击根目录 `启动看盘小助手.bat` 无黑框启动。
 
-## 封装为独立 EXE
+## 打包构建（一键产出安装包 + 绿色版）
 
-安装 PyInstaller 后运行 `build_exe.bat` 即可生成独立单文件 `看盘小助手.exe`（配置文件 `config.json` 会自动保存在 `.exe` 同级目录）：
+安装 PyInstaller 与 [Inno Setup 6](https://jrsoftware.org/isinfo.php) 后，运行 `packaging\build_exe.bat` 即可自动在项目最顶层生成 `看盘小助手_Setup.exe` 与 `看盘小助手-绿色免安装版.zip`：
 
 ```powershell
 .\.venv\Scripts\pip.exe install pyinstaller
-.\build_exe.bat
+.\packaging\build_exe.bat
 ```

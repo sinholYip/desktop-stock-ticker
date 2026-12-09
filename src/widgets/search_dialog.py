@@ -56,7 +56,7 @@ class SearchStockDialog(QDialog):
         super().__init__(parent)
         self._existing = set(existing_secids)
         self._req_seq = 0
-        self._worker: _SearchWorker | None = None
+        self._active_workers: set[QThread] = set()
         self._drag_pos: QPoint | None = None
 
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.Dialog | Qt.WindowStaysOnTopHint)
@@ -205,16 +205,24 @@ class SearchStockDialog(QDialog):
         self.status_label.setText("搜索中…")
         self._debounce.start()
 
+    def _track_worker(self, worker: QThread) -> None:
+        self._active_workers.add(worker)
+
+        def _cleanup() -> None:
+            self._active_workers.discard(worker)
+            worker.deleteLater()
+
+        worker.finished.connect(_cleanup)
+
     def _trigger_search(self) -> None:
         kw = self.input_edit.text().strip()
         if not kw:
             return
         self._req_seq += 1
         req_id = self._req_seq
-        worker = _SearchWorker(req_id, kw, self)
+        worker = _SearchWorker(req_id, kw)
         worker.finished_with_results.connect(self._on_search_finished)
-        worker.finished.connect(worker.deleteLater)
-        self._worker = worker
+        self._track_worker(worker)
         worker.start()
 
     def _on_search_finished(self, req_id: int, results: list[SearchResult]) -> None:
@@ -259,14 +267,23 @@ class SearchStockDialog(QDialog):
         }
         if res.secid.startswith("ths_gn."):
             self.status_label.setText(f"正在接入概念板块「{res.name}」分时…")
-            resolver = _BoardResolveWorker(info, self)
+            resolver = _BoardResolveWorker(info)
             resolver.resolved.connect(self._on_board_resolved)
-            resolver.finished.connect(resolver.deleteLater)
-            self._resolver = resolver
+            self._track_worker(resolver)
             resolver.start()
         else:
             self.status_label.setText(f"已添加「{res.name}」")
             self.stock_added.emit(info)
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        self._debounce.stop()
+        # 断开信号并保持未完成线程存活至自然结束，避免 QDialog 销毁导致 Qt 崩溃
+        for worker in list(self._active_workers):
+            try:
+                worker.blockSignals(True)
+            except Exception:
+                pass
+        super().closeEvent(event)
 
     def _on_board_resolved(self, info: dict) -> None:
         self._existing.add(info["secid"])

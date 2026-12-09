@@ -62,6 +62,9 @@ class StockRowWidget(QWidget):
         self._max_name_chars = 4
         self._row_height = 25
         self._badge_font_px = 8
+        self._last_scale_key: tuple[int, int, bool] | None = None
+        self._last_badge_style_key: tuple[int, bool, str] | None = None
+        self._last_pct_color: str = ""
         self._press_global_pos: QPoint | None = None
         self._is_dragging: bool = False
 
@@ -118,7 +121,7 @@ class StockRowWidget(QWidget):
         self.price_label = QLabel("--", self.quote_box)
         self.price_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         self.price_label.setFont(QFont("Consolas", 7))
-        self.price_label.setStyleSheet("color: #8B949E; background: transparent;")
+        self.price_label.setStyleSheet("color: #B4B4BC; background: transparent;")
 
         quote_layout.addWidget(self.pct_label)
         quote_layout.addWidget(self.price_label)
@@ -194,6 +197,10 @@ class StockRowWidget(QWidget):
         if font_px is not None:
             self._badge_font_px = font_px
         px = self._badge_font_px
+        key = (px, self._stealth_dimmed, self._market)
+        if key == self._last_badge_style_key:
+            return
+        self._last_badge_style_key = key
         if self._stealth_dimmed:
             fg, border = "#7A7A80", "rgba(255, 255, 255, 0.09)"
         else:
@@ -208,7 +215,12 @@ class StockRowWidget(QWidget):
 
     def apply_scale(self, row_height: int, window_width: int) -> None:
         """根据窗口当前宽高响应式调整行高、字号、徽标与名称宽度"""
-        self._row_height = max(22, min(68, row_height))
+        clamped_h = max(22, min(68, row_height))
+        scale_key = (clamped_h, window_width, self._minimal_mode)
+        if scale_key == self._last_scale_key:
+            return
+        self._last_scale_key = scale_key
+        self._row_height = clamped_h
         self.setFixedHeight(self._row_height)
 
         # 结合行高与宽度计算柔和缩放因子（1.0 为迷你默认基准）
@@ -367,10 +379,11 @@ class StockRowWidget(QWidget):
         color = self._color_for_change(q.change)
 
         self.pct_label.setText(f"{sign}{q.change_pct:.2f}%")
-        self.pct_label.setStyleSheet(f"color: {color}; background: transparent;")
+        if color != self._last_pct_color:
+            self._last_pct_color = color
+            self.pct_label.setStyleSheet(f"color: {color}; background: transparent;")
 
         self.price_label.setText(f"{q.price:.{dec}f}")
-        self.price_label.setStyleSheet("color: #B4B4BC; background: transparent;")
 
         tip_lines = [
             f"{q.name} ({q.code}) [{q.market}]",
@@ -447,3 +460,4 @@ class StockRowWidget(QWidget):
         menu.addSeparator()
         menu.addAction(act_remove)
         menu.exec(self.mapToGlobal(pos))
+        menu.deleteLater()

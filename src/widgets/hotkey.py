@@ -162,11 +162,23 @@ def format_qt_key_event(key: int, modifiers: Qt.KeyboardModifiers) -> str | None
 
 
 class WindowsHotkeyFilter(QAbstractNativeEventFilter):
-    """监听并支持热更新多个 Windows 原生全局热键"""
+    """监听并支持热更新多个 Windows 原生全局热键，以及单实例唤起消息"""
 
     def __init__(self) -> None:
         super().__init__()
         self._callbacks: dict[int, Callable[[], None]] = {}
+        self._custom_msgs: dict[int, Callable[[], None]] = {}
+
+    def register_custom_message(self, msg_name: str, callback: Callable[[], None]) -> int:
+        if sys.platform != "win32":
+            return 0
+        try:
+            msg_id = int(ctypes.windll.user32.RegisterWindowMessageW(msg_name))
+            if msg_id:
+                self._custom_msgs[msg_id] = callback
+            return msg_id
+        except Exception:
+            return 0
 
     def register_shortcut(self, hotkey_id: int, shortcut: str, callback: Callable[[], None]) -> bool:
         if sys.platform != "win32":
@@ -200,6 +212,9 @@ class WindowsHotkeyFilter(QAbstractNativeEventFilter):
                 msg = wintypes.MSG.from_address(int(message))
                 if msg.message == WM_HOTKEY and msg.wParam in self._callbacks:
                     self._callbacks[msg.wParam]()
+                    return True, 0
+                if msg.message in self._custom_msgs:
+                    self._custom_msgs[msg.message]()
                     return True, 0
             except Exception:
                 pass

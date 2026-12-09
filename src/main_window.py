@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import ctypes
 import sys
+import time
+from datetime import datetime
 
 from PySide6.QtCore import QEvent, QPoint, QRect, QRectF, QSize, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import (
@@ -36,29 +38,44 @@ from market_api import (
     MarketTurnover,
     SSE_SECID,
     StockQuote,
-    fetch_all_trends,
-    fetch_market_turnover,
+    fetch_dashboard_data,
     format_amount,
 )
 from widgets.hotkey import WindowsHotkeyFilter
-from widgets.hotkey_dialog import HotkeySettingsDialog
-from widgets.search_dialog import SearchStockDialog
 from widgets.sparkline import SparklineWidget
 from widgets.stock_row import StockRowWidget
 
+_PIN_ICON_CACHE: dict[tuple[bool, bool], QIcon] = {}
+
 
 class QuoteFetchWorker(QThread):
-    quotes_ready = Signal(dict, object)
+    quotes_ready = Signal(dict, object, bool)
 
-    def __init__(self, stocks: list[dict], fetch_turnover: bool = True, parent=None) -> None:
+    def __init__(
+        self,
+        stocks: list[dict],
+        fetch_turnover: bool = True,
+        cached_quotes: dict[str, StockQuote] | None = None,
+        cached_turnover: MarketTurnover | None = None,
+        full_trend_refresh: bool = True,
+        parent=None,
+    ) -> None:
         super().__init__(parent)
         self._stocks = list(stocks)
         self._fetch_turnover = fetch_turnover
+        self._cached_quotes = dict(cached_quotes) if cached_quotes else {}
+        self._cached_turnover = cached_turnover
+        self._full_trend_refresh = full_trend_refresh
 
     def run(self) -> None:
-        data = fetch_all_trends(self._stocks)
-        turnover = fetch_market_turnover() if self._fetch_turnover else None
-        self.quotes_ready.emit(data, turnover)
+        data, turnover = fetch_dashboard_data(
+            self._stocks,
+            fetch_turnover=self._fetch_turnover,
+            cached_quotes=self._cached_quotes,
+            cached_turnover=self._cached_turnover,
+            full_trend_refresh=self._full_trend_refresh,
+        )
+        self.quotes_ready.emit(data, turnover, self._full_trend_refresh)
 
 
 def create_tray_icon() -> QIcon:
@@ -96,7 +113,12 @@ def create_tray_icon() -> QIcon:
 
 
 def create_pin_icon(pinned: bool, muted: bool = False) -> QIcon:
-    """绘制黑白暗色系清晰抗锯齿图钉图标（已置顶为亮白竖钉，未置顶为低调灰斜钉）"""
+    """绘制黑白暗色系清晰抗锯齿图钉图标（已置顶为亮白竖钉，未置顶为低调灰斜钉），按状态缓存"""
+    key = (pinned, muted)
+    cached = _PIN_ICON_CACHE.get(key)
+    if cached is not None:
+        return cached
+
     pix = QPixmap(32, 32)
     pix.fill(Qt.transparent)
     p = QPainter(pix)
@@ -125,7 +147,9 @@ def create_pin_icon(pinned: bool, muted: bool = False) -> QIcon:
         p.setPen(pen)
     p.drawLine(0, -1, 0, 10)
     p.end()
-    return QIcon(pix)
+    icon = QIcon(pix)
+    _PIN_ICON_CACHE[key] = icon
+    return icon
 
 
 def set_win32_topmost(hwnd: int, topmost: bool) -> None:
@@ -214,22 +238,30 @@ class FloatingTickerWindow(QWidget):
 
     def __init__(self) -> None:
         super().__init__()
+        self._initializing: bool = True
         self.cfg = load_config()
         self._rows: dict[str, StockRowWidget] = {}
         self._quote_cache: dict[str, StockQuote] = {}
         self._turnover_cache: MarketTurnover | None = None
         self._worker: QuoteFetchWorker | None = None
+        self._tray_menu: QMenu | None = None
         self._hovered: bool = False
         self._drag_pos: QPoint | None = None
         self._resizing_edges: set[str] = set()
         self._resize_start_global: QPoint = QPoint()
         self._resize_start_geom: QRect = QRect()
         self._manual_height: bool = isinstance(self.cfg.get("window_height"), int)
+        self._last_toolbar_state: tuple[bool, int, bool, bool] | None = None
+        self._last_sse_colors: tuple[str, str, str] = ("", "", "")
+        self._last_full_refresh_ts: float = 0.0
+        self._last_full_refresh_minute: str = ""
+        self._last_refresh_ts: float = 0.0
 
         self._setup_window_flags()
         self._build_ui()
         self._rebuild_rows(preserve_height=self._manual_height)
         self._apply_window_geometry()
+        self._initializing = False
         self._apply_responsive_layout()
         self._apply_opacity()
         self._setup_tray()
@@ -240,22 +272,29 @@ class FloatingTickerWindow(QWidget):
         if app is not None:
             app.installEventFilter(self)
 
+        # Ctrl+滚轮透明度防抖保存定时器
+        self._opacity_save_timer = QTimer(self)
+        self._opacity_save_timer.setSingleShot(True)
+        self._opacity_save_timer.setInterval(350)
+        self._opacity_save_timer.timeout.connect(self._commit_opacity_change)
+
         # 定时刷新行情
         self._timer = QTimer(self)
-        self._timer.timeout.connect(self.refresh_quotes)
+        self._timer.timeout.connect(self._on_refresh_timer)
         self._restart_timer()
 
         # Pin 置顶巩固定时器
         self._pin_timer = QTimer(self)
-        self._pin_timer.setInterval(1500)
+        self._pin_timer.setInterval(2000)
         self._pin_timer.timeout.connect(self._enforce_topmost)
         if self.cfg.get("always_on_top", True):
             self._pin_timer.start()
 
-        QTimer.singleShot(120, self.refresh_quotes)
-        QTimer.singleShot(200, self._enforce_topmost)
+        QTimer.singleShot(20, lambda: self.refresh_quotes(force_full=True))
+        QTimer.singleShot(180, self._enforce_topmost)
 
     def _setup_window_flags(self) -> None:
+        self.setWindowTitle("看盘小助手")
         flags = Qt.FramelessWindowHint | Qt.Tool
         if self.cfg.get("always_on_top", True):
             flags |= Qt.WindowStaysOnTopHint
@@ -299,7 +338,7 @@ class FloatingTickerWindow(QWidget):
         self.btn_mode = self._make_icon_btn(
             "精", "切换「纯图模式（仅名称+走势图）」/「带价格模式」", self.toggle_minimal_mode
         )
-        self.btn_refresh = self._make_icon_btn("↻", "立即刷新行情", self.refresh_quotes)
+        self.btn_refresh = self._make_icon_btn("↻", "立即刷新行情", lambda: self.refresh_quotes(force_full=True))
         self.btn_menu = self._make_icon_btn("⋯", "更多设置", self._show_main_menu_from_button)
         self.btn_hide = self._make_icon_btn("—", "隐藏到托盘（Alt+Q 老板键）", self.hide)
 
@@ -440,30 +479,36 @@ class FloatingTickerWindow(QWidget):
         return btn
 
     def _set_toolbar_muted(self, muted: bool) -> None:
+        btn_font_px = 10 if self.width() >= 280 else 9
+        pinned = bool(self.cfg.get("always_on_top", True))
+        minimal = bool(self.cfg.get("minimal_mode", True))
+        state = (muted, btn_font_px, pinned, minimal)
+        if state == self._last_toolbar_state:
+            return
+        self._last_toolbar_state = state
+
         alpha = "0.24" if muted else "0.86"
         hover_bg = "rgba(255, 255, 255, 0.11)"
         hover_bd = "rgba(255, 255, 255, 0.18)"
         self.title_label.setStyleSheet(f"color: rgba(238, 238, 242, {alpha}); background: transparent;")
-        btn_font_px = 10 if self.width() >= 280 else 9
+        btn_style = (
+            f"QPushButton {{"
+            f" color: rgba(238, 238, 242, {alpha});"
+            f" background: transparent;"
+            f" border: 1px solid transparent;"
+            f" border-radius: 8px;"
+            f" font-family: 'Microsoft YaHei UI';"
+            f" font-size: {btn_font_px}px;"
+            f" font-weight: 600;"
+            f"}}"
+            f"QPushButton:hover {{"
+            f" color: #FFFFFF;"
+            f" background: {hover_bg};"
+            f" border: 1px solid {hover_bd};"
+            f"}}"
+        )
         for btn in (self.btn_add, self.btn_refresh, self.btn_menu, self.btn_hide):
-            btn.setStyleSheet(
-                f"""
-                QPushButton {{
-                    color: rgba(238, 238, 242, {alpha});
-                    background: transparent;
-                    border: 1px solid transparent;
-                    border-radius: 8px;
-                    font-family: 'Microsoft YaHei UI';
-                    font-size: {btn_font_px}px;
-                    font-weight: 600;
-                }}
-                QPushButton:hover {{
-                    color: #FFFFFF;
-                    background: {hover_bg};
-                    border: 1px solid {hover_bd};
-                }}
-                """
-            )
+            btn.setStyleSheet(btn_style)
         self._update_mode_button_style(muted=muted)
         self._update_pin_button_style(muted=muted)
 
@@ -599,7 +644,8 @@ class FloatingTickerWindow(QWidget):
 
         if not preserve_height:
             self._auto_fit_height()
-        self._apply_responsive_layout()
+        if not self._initializing:
+            self._apply_responsive_layout()
 
     def _auto_fit_height(self) -> None:
         count = len(self.cfg.get("stocks", []))
@@ -787,16 +833,28 @@ class FloatingTickerWindow(QWidget):
     def _setup_tray(self) -> None:
         self.tray_icon = QSystemTrayIcon(create_tray_icon(), self)
         self.tray_icon.activated.connect(self._on_tray_activated)
-        self.tray_icon.setContextMenu(self._build_context_menu(for_tray=True))
+        self._sync_tray_menu()
         self._update_hotkey_tooltips()
         self.tray_icon.show()
 
     def _setup_hotkey(self) -> None:
         self._hotkey_filter = WindowsHotkeyFilter()
+        self._hotkey_filter.register_custom_message(
+            "KanpanHelper_ActivateWindow_v1",
+            self._activate_from_external,
+        )
         app = QApplication.instance()
         if app is not None:
             app.installNativeEventFilter(self._hotkey_filter)
         self._register_hotkeys(self.cfg.get("hotkeys", DEFAULT_HOTKEYS))
+
+    def _activate_from_external(self) -> None:
+        if not self.isVisible():
+            self.show()
+        self.raise_()
+        self._enforce_topmost()
+        if time.monotonic() - self._last_refresh_ts >= 3.0:
+            self.refresh_quotes(force_full=False)
 
     def _register_hotkeys(self, hotkey_map: dict[str, str]) -> list[str]:
         """重新注册所有全局快捷键，返回注册失败（被系统占用）的 key_id 列表"""
@@ -819,6 +877,8 @@ class FloatingTickerWindow(QWidget):
         return failed
 
     def open_hotkey_dialog(self) -> None:
+        from widgets.hotkey_dialog import HotkeySettingsDialog
+
         # 打开录制窗口前先暂停全局热键，避免录制已绑定按键时误触老板键/穿透
         if hasattr(self, "_hotkey_filter"):
             self._hotkey_filter.unregister_all()
@@ -914,7 +974,7 @@ class FloatingTickerWindow(QWidget):
         menu.addAction(act_add)
 
         act_refresh = QAction("立即刷新行情", menu)
-        act_refresh.triggered.connect(self.refresh_quotes)
+        act_refresh.triggered.connect(lambda: self.refresh_quotes(force_full=True))
         menu.addAction(act_refresh)
 
         menu.addSeparator()
@@ -1016,11 +1076,17 @@ class FloatingTickerWindow(QWidget):
         menu = self._build_context_menu(for_tray=False)
         pos = self.btn_menu.mapToGlobal(QPoint(0, self.btn_menu.height() + 4))
         menu.exec(pos)
-        self.tray_icon.setContextMenu(self._build_context_menu(for_tray=True))
+        menu.deleteLater()
+        self._sync_tray_menu()
 
     def _sync_tray_menu(self) -> None:
         if hasattr(self, "tray_icon"):
-            self.tray_icon.setContextMenu(self._build_context_menu(for_tray=True))
+            old_menu = self._tray_menu
+            new_menu = self._build_context_menu(for_tray=True)
+            self._tray_menu = new_menu
+            self.tray_icon.setContextMenu(new_menu)
+            if old_menu is not None:
+                old_menu.deleteLater()
 
     def reset_compact_size(self) -> None:
         self._manual_height = False
@@ -1083,12 +1149,20 @@ class FloatingTickerWindow(QWidget):
             if self._turnover_cache is not None:
                 self._update_sse_bar(self._turnover_cache)
             else:
-                self.refresh_quotes()
+                self.refresh_quotes(force_full=True)
         self._sync_tray_menu()
 
-    def set_opacity(self, value: float) -> None:
+    def set_opacity(self, value: float, debounce: bool = False) -> None:
         self.cfg["opacity"] = value
         self._apply_opacity()
+        if debounce:
+            self._opacity_save_timer.start()
+        else:
+            self._opacity_save_timer.stop()
+            save_config(self.cfg)
+            self._sync_tray_menu()
+
+    def _commit_opacity_change(self) -> None:
         save_config(self.cfg)
         self._sync_tray_menu()
 
@@ -1116,8 +1190,21 @@ class FloatingTickerWindow(QWidget):
 
         if self.cfg.get("click_through", False):
             self._apply_click_through(True)
+        self._last_toolbar_state = None
         self._update_pin_button_style(muted=not self._hovered)
         self._sync_tray_menu()
+
+    def _apply_sse_label_colors(self, amt_color: str, pred_color: str, diff_color: str | None = None) -> None:
+        prev_amt, prev_pred, prev_diff = self._last_sse_colors
+        if amt_color != prev_amt:
+            self.sse_amt_label.setStyleSheet(f"color: {amt_color}; background: transparent;")
+        if pred_color != prev_pred:
+            self.sse_pred_label.setStyleSheet(f"color: {pred_color}; background: transparent;")
+        next_diff = prev_diff
+        if diff_color is not None and diff_color != prev_diff:
+            self.sse_diff_label.setStyleSheet(f"color: {diff_color}; background: transparent;")
+            next_diff = diff_color
+        self._last_sse_colors = (amt_color, pred_color, next_diff)
 
     def _apply_row_styles(self) -> None:
         minimal = bool(self.cfg.get("minimal_mode", True))
@@ -1138,14 +1225,49 @@ class FloatingTickerWindow(QWidget):
         )
         amt_color = "#A1A1A6" if stealth_dimmed else "#F5F5F7"
         pred_color = "#7A7A80" if stealth_dimmed else "#D4D4D8"
-        self.sse_amt_label.setStyleSheet(f"color: {amt_color}; background: transparent;")
-        self.sse_pred_label.setStyleSheet(f"color: {pred_color}; background: transparent;")
+        self._apply_sse_label_colors(amt_color, pred_color)
+
+    def _is_market_idle(self) -> bool:
+        """判断当前是否明显处于休市空窗期（周末，或仅含A股/板块且处于非交易时段）"""
+        now = datetime.now()
+        wd = now.weekday()  # 0=Mon .. 5=Sat, 6=Sun
+        hm = now.hour * 60 + now.minute
+        # 周六 06:00 后至周一 09:00 前，A/港/美均休市
+        if (wd == 5 and hm >= 360) or wd == 6 or (wd == 0 and hm < 540):
+            return True
+        stocks = self.cfg.get("stocks", [])
+        has_overseas = any(s.get("market") in ("港", "美") for s in stocks)
+        if not has_overseas:
+            # 仅关注 A股/指数/ETF/板块：交易时段为 09:10-15:10
+            if hm < 550 or hm > 910:
+                return True
+        return False
+
+    def _effective_refresh_ms(self) -> int:
+        sec = max(2, int(self.cfg.get("refresh_seconds", 5)))
+        if self._is_market_idle():
+            sec = max(sec, 60)
+        return sec * 1000
 
     def _restart_timer(self) -> None:
-        sec = max(2, int(self.cfg.get("refresh_seconds", 5)))
-        self._timer.start(sec * 1000)
+        if not self.isVisible() and not self._initializing:
+            self._timer.stop()
+            return
+        self._timer.start(self._effective_refresh_ms())
+
+    def _on_refresh_timer(self) -> None:
+        if not self.isVisible():
+            self._timer.stop()
+            return
+        # 若交易状态切换（开盘/休市），动态同步轮询周期
+        desired_ms = self._effective_refresh_ms()
+        if self._timer.interval() != desired_ms:
+            self._timer.setInterval(desired_ms)
+        self.refresh_quotes(force_full=False)
 
     def open_search_dialog(self) -> None:
+        from widgets.search_dialog import SearchStockDialog
+
         existing = {s["secid"] for s in self.cfg.get("stocks", [])}
         dlg = SearchStockDialog(existing_secids=existing, parent=self)
         dlg.stock_added.connect(self._on_stock_added)
@@ -1170,7 +1292,17 @@ class FloatingTickerWindow(QWidget):
         self.cfg["stocks"] = stocks
         save_config(self.cfg)
         self._rebuild_rows(preserve_height=self._manual_height)
-        self.refresh_quotes()
+        self._restart_timer()
+        self.refresh_quotes(force_full=True)
+
+    def _move_row_in_layout(self, from_idx: int, to_idx: int) -> None:
+        if from_idx == to_idx:
+            return
+        layout_item = self.rows_layout.takeAt(from_idx)
+        if layout_item is not None:
+            w = layout_item.widget()
+            if w is not None:
+                self.rows_layout.insertWidget(to_idx, w)
 
     def _move_stock_up(self, secid: str) -> None:
         stocks = self.cfg.get("stocks", [])
@@ -1178,7 +1310,7 @@ class FloatingTickerWindow(QWidget):
             if s["secid"] == secid and i > 0:
                 stocks[i - 1], stocks[i] = stocks[i], stocks[i - 1]
                 save_config(self.cfg)
-                self._rebuild_rows(preserve_height=True)
+                self._move_row_in_layout(i, i - 1)
                 return
 
     def _move_stock_down(self, secid: str) -> None:
@@ -1187,7 +1319,7 @@ class FloatingTickerWindow(QWidget):
             if s["secid"] == secid and i < len(stocks) - 1:
                 stocks[i + 1], stocks[i] = stocks[i], stocks[i + 1]
                 save_config(self.cfg)
-                self._rebuild_rows(preserve_height=True)
+                self._move_row_in_layout(i, i + 1)
                 return
 
     def _pin_stock_top(self, secid: str) -> None:
@@ -1197,7 +1329,7 @@ class FloatingTickerWindow(QWidget):
                 item = stocks.pop(i)
                 stocks.insert(0, item)
                 save_config(self.cfg)
-                self._rebuild_rows(preserve_height=True)
+                self._move_row_in_layout(i, 0)
                 return
 
     def _on_row_drag_moved(self, secid: str, global_y: int) -> None:
@@ -1250,16 +1382,52 @@ class FloatingTickerWindow(QWidget):
         if secid != SSE_SECID:
             self._quote_cache.pop(secid, None)
         save_config(self.cfg)
-        self._rebuild_rows(preserve_height=self._manual_height)
 
-    def refresh_quotes(self) -> None:
+        row = self._rows.pop(secid, None)
+        if row is not None:
+            self.rows_layout.removeWidget(row)
+            row.deleteLater()
+
+        if not stocks:
+            self.scroll_area.hide()
+            self.empty_label.show()
+        if not self._manual_height:
+            self._auto_fit_height()
+        self._apply_responsive_layout()
+        self._restart_timer()
+
+    def _should_full_trend_refresh(self, stocks: list[dict], fetch_turnover: bool) -> bool:
+        now = time.monotonic()
+        if self._last_full_refresh_ts <= 0:
+            return True
+        if any(s["secid"] not in self._quote_cache for s in stocks):
+            return True
+        if fetch_turnover and (self._turnover_cache is None or not self._turnover_cache.today_cum):
+            return True
+        elapsed = now - self._last_full_refresh_ts
+        if elapsed >= 45.0:
+            return True
+        cur_min = datetime.now().strftime("%Y%m%d%H%M")
+        if cur_min != self._last_full_refresh_minute and elapsed >= 15.0:
+            return True
+        return False
+
+    def refresh_quotes(self, force_full: bool = False) -> None:
         stocks = list(self.cfg.get("stocks", []))
         fetch_turnover = bool(self.cfg.get("show_sse_volume", True))
         if not stocks and not fetch_turnover:
             return
         if self._worker is not None and self._worker.isRunning():
             return
-        worker = QuoteFetchWorker(stocks, fetch_turnover=fetch_turnover, parent=self)
+        full_trend = force_full or self._should_full_trend_refresh(stocks, fetch_turnover)
+        worker = QuoteFetchWorker(
+            stocks,
+            fetch_turnover=fetch_turnover,
+            cached_quotes=self._quote_cache,
+            cached_turnover=self._turnover_cache,
+            full_trend_refresh=full_trend,
+            parent=self,
+        )
         worker.quotes_ready.connect(self._on_quotes_ready)
         worker.finished.connect(self._on_worker_finished)
         self._worker = worker
@@ -1298,8 +1466,6 @@ class FloatingTickerWindow(QWidget):
         self.sse_pred_label.setText(f"预{_compact_amt(turnover.pred_full)}")
         amt_color = "#A1A1A6" if stealth_dimmed else "#F5F5F7"
         pred_color = "#7A7A80" if stealth_dimmed else "#D4D4D8"
-        self.sse_amt_label.setStyleSheet(f"color: {amt_color}; background: transparent;")
-        self.sse_pred_label.setStyleSheet(f"color: {pred_color}; background: transparent;")
 
         # 较昨日同期增减（如 -279亿 / +310亿）
         diff = turnover.diff_same_time
@@ -1319,7 +1485,7 @@ class FloatingTickerWindow(QWidget):
             diff_color = "#FB7185" if red_up else "#34D399"
         else:
             diff_color = "#34D399" if red_up else "#FB7185"
-        self.sse_diff_label.setStyleSheet(f"color: {diff_color}; background: transparent;")
+        self._apply_sse_label_colors(amt_color, pred_color, diff_color)
 
         self.sse_sparkline.set_data(
             prices=turnover.today_cum,
@@ -1345,7 +1511,16 @@ class FloatingTickerWindow(QWidget):
             f"更新时间：{turnover.updated_at}"
         )
 
-    def _on_quotes_ready(self, data: dict[str, StockQuote], turnover: MarketTurnover | None) -> None:
+    def _on_quotes_ready(
+        self,
+        data: dict[str, StockQuote],
+        turnover: MarketTurnover | None,
+        is_full: bool = True,
+    ) -> None:
+        self._last_refresh_ts = time.monotonic()
+        if is_full:
+            self._last_full_refresh_ts = self._last_refresh_ts
+            self._last_full_refresh_minute = datetime.now().strftime("%Y%m%d%H%M")
         name_updated = False
         for secid, quote in data.items():
             if not quote.error:
@@ -1422,12 +1597,14 @@ class FloatingTickerWindow(QWidget):
         self._manual_height = True
 
     def eventFilter(self, watched, event) -> bool:  # noqa: N802
+        etype = event.type()
+        if etype not in (QEvent.MouseMove, QEvent.MouseButtonPress, QEvent.MouseButtonRelease):
+            return super().eventFilter(watched, event)
         if not self.isVisible() or bool(self.cfg.get("click_through", False)):
             return super().eventFilter(watched, event)
 
         # 只关注发生在主窗口及其内部子控件上的鼠标事件
         if isinstance(watched, QWidget) and (watched is self or self.isAncestorOf(watched)):
-            etype = event.type()
             if etype == QEvent.MouseMove:
                 global_pos = event.globalPosition().toPoint()
                 if self._resizing_edges and event.buttons() & Qt.LeftButton:
@@ -1462,9 +1639,26 @@ class FloatingTickerWindow(QWidget):
 
         return super().eventFilter(watched, event)
 
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        if not self._initializing:
+            self._restart_timer()
+            if bool(self.cfg.get("always_on_top", True)) and hasattr(self, "_pin_timer"):
+                self._pin_timer.start()
+            if time.monotonic() - self._last_refresh_ts >= 5.0:
+                self.refresh_quotes(force_full=False)
+
+    def hideEvent(self, event) -> None:  # noqa: N802
+        if hasattr(self, "_timer"):
+            self._timer.stop()
+        if hasattr(self, "_pin_timer"):
+            self._pin_timer.stop()
+        super().hideEvent(event)
+
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
-        self._apply_responsive_layout()
+        if not self._initializing:
+            self._apply_responsive_layout()
 
     def enterEvent(self, event) -> None:  # noqa: N802
         self._hovered = True
@@ -1489,7 +1683,7 @@ class FloatingTickerWindow(QWidget):
     def wheelEvent(self, event) -> None:  # noqa: N802
         if event.modifiers() & Qt.ControlModifier:
             delta = 0.05 if event.angleDelta().y() > 0 else -0.05
-            self.set_opacity(float(self.cfg.get("opacity", 0.82)) + delta)
+            self.set_opacity(float(self.cfg.get("opacity", 0.82)) + delta, debounce=True)
             event.accept()
             return
         super().wheelEvent(event)
@@ -1508,6 +1702,7 @@ class FloatingTickerWindow(QWidget):
         elif event.button() == Qt.RightButton:
             menu = self._build_context_menu(for_tray=False)
             menu.exec(QCursor.pos())
+            menu.deleteLater()
             self._sync_tray_menu()
             event.accept()
 
@@ -1535,6 +1730,8 @@ class FloatingTickerWindow(QWidget):
 
     def quit_app(self) -> None:
         self._timer.stop()
+        if hasattr(self, "_opacity_save_timer"):
+            self._opacity_save_timer.stop()
         if hasattr(self, "_pin_timer"):
             self._pin_timer.stop()
         if hasattr(self, "_hotkey_filter"):

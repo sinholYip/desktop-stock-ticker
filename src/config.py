@@ -1,4 +1,6 @@
+import copy
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -6,8 +8,29 @@ from typing import Any
 if getattr(sys, "frozen", False):
     APP_DIR = Path(sys.executable).resolve().parent
 else:
-    APP_DIR = Path(__file__).resolve().parent
-CONFIG_PATH = APP_DIR / "config.json"
+    APP_DIR = Path(__file__).resolve().parent.parent
+
+
+def _resolve_config_path() -> Path:
+    local_path = APP_DIR / "config.json"
+    if local_path.exists():
+        if os.access(local_path, os.W_OK):
+            return local_path
+    else:
+        if os.access(APP_DIR, os.W_OK):
+            return local_path
+    appdata = os.environ.get("APPDATA")
+    if appdata:
+        fallback_dir = Path(appdata) / "看盘小助手"
+        try:
+            fallback_dir.mkdir(parents=True, exist_ok=True)
+            return fallback_dir / "config.json"
+        except Exception:
+            pass
+    return local_path
+
+
+CONFIG_PATH = _resolve_config_path()
 
 DEFAULT_STOCKS = [
     {"secid": "1.000001", "name": "上证指数", "code": "000001", "market": "A"},
@@ -45,7 +68,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
 
 
 def load_config() -> dict[str, Any]:
-    cfg = json.loads(json.dumps(DEFAULT_CONFIG))
+    cfg = copy.deepcopy(DEFAULT_CONFIG)
     if CONFIG_PATH.exists():
         try:
             with CONFIG_PATH.open("r", encoding="utf-8") as f:
@@ -55,7 +78,7 @@ def load_config() -> dict[str, Any]:
         except Exception:
             pass
     if not isinstance(cfg.get("stocks"), list):
-        cfg["stocks"] = json.loads(json.dumps(DEFAULT_STOCKS))
+        cfg["stocks"] = copy.deepcopy(DEFAULT_STOCKS)
     merged_hk = dict(DEFAULT_HOTKEYS)
     if isinstance(cfg.get("hotkeys"), dict):
         for k in DEFAULT_HOTKEYS:
@@ -67,8 +90,16 @@ def load_config() -> dict[str, Any]:
 
 
 def save_config(cfg: dict[str, Any]) -> None:
+    tmp_path = CONFIG_PATH.with_suffix(".json.tmp")
     try:
-        with CONFIG_PATH.open("w", encoding="utf-8") as f:
+        CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        with tmp_path.open("w", encoding="utf-8") as f:
             json.dump(cfg, f, ensure_ascii=False, indent=2)
+            f.flush()
+        os.replace(tmp_path, CONFIG_PATH)
     except Exception:
-        pass
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except Exception:
+            pass

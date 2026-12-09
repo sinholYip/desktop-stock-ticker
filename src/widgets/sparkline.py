@@ -7,6 +7,7 @@ from PySide6.QtGui import (
     QPainter,
     QPainterPath,
     QPen,
+    QPixmap,
 )
 from PySide6.QtWidgets import QSizePolicy, QWidget
 
@@ -39,6 +40,8 @@ class SparklineWidget(QWidget):
         self._red_up: bool = True
         self._full_day_scale: bool = True
         self._stealth_dimmed: bool = False
+        self._cache_pixmap: QPixmap | None = None
+        self._cache_key: tuple[int, int, float] | None = None
 
         self.setMinimumHeight(16)
         self.setMinimumWidth(48)
@@ -66,6 +69,7 @@ class SparklineWidget(QWidget):
         self._red_up = red_up
         self._full_day_scale = full_day_scale
         self._stealth_dimmed = stealth_dimmed
+        self._cache_pixmap = None
         self.update()
 
     def set_style_options(
@@ -74,9 +78,16 @@ class SparklineWidget(QWidget):
         full_day_scale: bool,
         stealth_dimmed: bool = False,
     ) -> None:
+        if (
+            self._red_up == red_up
+            and self._full_day_scale == full_day_scale
+            and self._stealth_dimmed == stealth_dimmed
+        ):
+            return
         self._red_up = red_up
         self._full_day_scale = full_day_scale
         self._stealth_dimmed = stealth_dimmed
+        self._cache_pixmap = None
         self.update()
 
     def _trend_color(self) -> QColor:
@@ -95,28 +106,39 @@ class SparklineWidget(QWidget):
         return self.COLOR_GREEN if is_up else self.COLOR_RED
 
     def paintEvent(self, event) -> None:  # noqa: N802
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.Antialiasing, True)
-
         rect = self.rect()
-        pad_x = 3.5
-        pad_y = max(3.0, min(6.0, rect.height() * 0.14))
-        w = max(1.0, rect.width() - pad_x * 2)
-        h = max(1.0, rect.height() - pad_y * 2)
-
-        if not self._prices:
-            mid_y = pad_y + h / 2.0
-            pen = QPen(QColor(255, 255, 255, 38), 1.0, Qt.DashLine)
-            painter.setPen(pen)
-            painter.drawLine(QPointF(pad_x, mid_y), QPointF(pad_x + w, mid_y))
-            painter.end()
+        if rect.width() <= 0 or rect.height() <= 0:
             return
+        dpr = self.devicePixelRatioF() or 1.0
+        cache_key = (rect.width(), rect.height(), round(dpr, 2))
 
-        if self._series_mode == "turnover":
-            self._paint_turnover(painter, pad_x, pad_y, w, h)
-        else:
-            self._paint_price(painter, pad_x, pad_y, w, h)
+        if self._cache_pixmap is None or self._cache_key != cache_key:
+            pm = QPixmap(max(1, int(round(rect.width() * dpr))), max(1, int(round(rect.height() * dpr))))
+            pm.setDevicePixelRatio(dpr)
+            pm.fill(Qt.transparent)
+            p = QPainter(pm)
+            p.setRenderHint(QPainter.Antialiasing, True)
 
+            pad_x = 3.5
+            pad_y = max(3.0, min(6.0, rect.height() * 0.14))
+            w = max(1.0, rect.width() - pad_x * 2)
+            h = max(1.0, rect.height() - pad_y * 2)
+
+            if not self._prices:
+                mid_y = pad_y + h / 2.0
+                pen = QPen(QColor(255, 255, 255, 38), 1.0, Qt.DashLine)
+                p.setPen(pen)
+                p.drawLine(QPointF(pad_x, mid_y), QPointF(pad_x + w, mid_y))
+            elif self._series_mode == "turnover":
+                self._paint_turnover(p, pad_x, pad_y, w, h)
+            else:
+                self._paint_price(p, pad_x, pad_y, w, h)
+            p.end()
+            self._cache_pixmap = pm
+            self._cache_key = cache_key
+
+        painter = QPainter(self)
+        painter.drawPixmap(0, 0, self._cache_pixmap)
         painter.end()
 
     def _paint_turnover(
