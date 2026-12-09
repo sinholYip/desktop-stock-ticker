@@ -601,6 +601,8 @@ class FloatingTickerWindow(QWidget):
             item = self.rows_layout.takeAt(0)
             w = item.widget()
             if w is not None:
+                w.hide()
+                w.setParent(None)
                 w.deleteLater()
         self._rows.clear()
 
@@ -1386,6 +1388,8 @@ class FloatingTickerWindow(QWidget):
         row = self._rows.pop(secid, None)
         if row is not None:
             self.rows_layout.removeWidget(row)
+            row.hide()
+            row.setParent(None)
             row.deleteLater()
 
         if not stocks:
