@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from PySide6.QtCore import QPoint, Qt, Signal
-from PySide6.QtGui import QAction, QFont
+from PySide6.QtGui import QAction, QFont, QFontMetrics
 from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
@@ -226,50 +226,62 @@ class StockRowWidget(QWidget):
         # 结合行高与宽度计算柔和缩放因子（1.0 为迷你默认基准）
         h_factor = self._row_height / 25.0
         w_factor = window_width / (200.0 if self._minimal_mode else 252.0)
-        scale = max(0.85, min(1.55, min(h_factor, max(0.95, w_factor))))
+        scale = max(0.76, min(1.55, min(h_factor, max(0.76, w_factor))))
 
-        pad_x = max(5, int(6 * scale))
+        pad_x = 4 if window_width < 195 else max(5, int(6 * scale))
         pad_y = max(1, int(2 * scale))
+        spacing = 3 if window_width < 195 else max(4, int(5 * scale))
         self._row_layout.setContentsMargins(pad_x, pad_y, pad_x, pad_y)
-        self._row_layout.setSpacing(max(4, int(5 * scale)))
+        self._row_layout.setSpacing(spacing)
 
         # 徽标与名称字号自适应
-        badge_sz = max(14, min(20, int(15 * scale)))
+        badge_sz = max(13, min(20, int(15 * scale)))
         self.badge_label.setFixedSize(badge_sz, badge_sz)
         self._apply_badge_style(font_px=max(7, min(11, int(8 * scale))))
 
-        name_pt = max(7.5, min(11.5, 8.0 * scale))
+        name_pt = max(6.8, min(11.5, 8.0 * scale))
         name_font = QFont("Microsoft YaHei UI")
         name_font.setPointSizeF(name_pt)
         name_font.setWeight(QFont.Medium if scale >= 1.15 else QFont.Normal)
         self.name_label.setFont(name_font)
 
-        # 宽度足够时显示更多汉字
+        # 宽度足够时显示更多汉字；完整模式极窄时略收紧名称留出右侧现价/涨跌幅空间
         if window_width >= 330:
             self._max_name_chars = 7
         elif window_width >= 260:
             self._max_name_chars = 5
+        elif not self._minimal_mode and window_width < 205:
+            self._max_name_chars = 3
         else:
             self._max_name_chars = 4
 
-        left_w = int(badge_sz + 8 + ((self._max_name_chars + 0.6) * name_pt * 1.38))
-        max_left = int(window_width * (0.46 if self._minimal_mode else 0.38))
-        self.left_box.setFixedWidth(max(62, min(left_w, max_left)))
-
-        # 右侧价格/涨跌幅字号自适应
-        pct_pt = max(7.5, min(11.0, 8.0 * scale))
+        # 右侧价格/涨跌幅字号自适应，按真实字体宽度保底，避免右端数字被截断
+        pct_pt = max(6.8, min(11.0, 8.0 * scale))
         pct_font = QFont("Consolas")
         pct_font.setPointSizeF(pct_pt)
         pct_font.setBold(True)
         self.pct_label.setFont(pct_font)
 
-        price_pt = max(6.8, min(9.5, 7.0 * scale))
+        price_pt = max(6.2, min(9.5, 7.0 * scale))
         price_font = QFont("Consolas")
         price_font.setPointSizeF(price_pt)
         self.price_label.setFont(price_font)
-        # 行高非常紧时隐藏第二行现价仅留涨跌幅，拉高后双行都显示
         self.price_label.setVisible(self._row_height >= 24)
-        self.quote_box.setFixedWidth(max(48, int(52 * scale)))
+
+        fm_pct = QFontMetrics(pct_font)
+        fm_price = QFontMetrics(price_font)
+        quote_w = max(
+            int(48 * scale),
+            fm_pct.horizontalAdvance(self.pct_label.text() if self.pct_label.text() != "--" else "+10.00%") + 3,
+            fm_price.horizontalAdvance(self.price_label.text() if self.price_label.text() != "--" else "19999.99") + 3,
+        )
+        self.quote_box.setFixedWidth(quote_w)
+
+        left_w = int(badge_sz + 8 + ((self._max_name_chars + 0.6) * name_pt * 1.38))
+        max_left = int(window_width * (0.46 if self._minimal_mode else 0.36))
+        min_left = 48 if (not self._minimal_mode and window_width < 205) else 58
+        self.left_box.setFixedWidth(max(min_left, min(left_w, max_left)))
+        self.sparkline.setMinimumWidth(20 if window_width < 210 else 44)
 
         self.name_label.setText(self._elide_name(self._name))
         self._position_delete_button()

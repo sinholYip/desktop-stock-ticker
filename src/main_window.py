@@ -12,6 +12,7 @@ from PySide6.QtGui import (
     QColor,
     QCursor,
     QFont,
+    QFontMetrics,
     QIcon,
     QLinearGradient,
     QPainter,
@@ -703,33 +704,31 @@ class FloatingTickerWindow(QWidget):
         else:
             self.scroll_area.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
 
-        # 底部两市成交额栏内部字号/宽度自适应
+        # 底部两市成交额栏内部字号/宽度自适应（基于真实字体度量，极窄窗口下右侧数字也绝不裁切）
         if show_sse:
-            s_factor = max(0.88, min(1.5, min(sse_h / 32.0, win_w / 205.0)))
-            pad_x = max(5, int(6 * s_factor))
+            s_factor = max(0.74, min(1.5, min(sse_h / 32.0, win_w / 205.0)))
+            pad_x = 4 if win_w < 195 else max(5, int(6 * s_factor))
+            sse_spacing = 3 if win_w < 195 else max(4, int(5 * s_factor))
             self._sse_layout.setContentsMargins(pad_x, 3, pad_x, 2)
-            self._sse_layout.setSpacing(max(4, int(5 * s_factor)))
+            self._sse_layout.setSpacing(sse_spacing)
 
-            title_pt = max(7.0, min(10.5, 7.5 * s_factor))
+            title_pt = max(6.4, min(10.5, 7.6 * s_factor))
             title_font = QFont("Microsoft YaHei UI")
             title_font.setPointSizeF(title_pt)
             self.sse_title_label.setFont(title_font)
 
             if win_w >= 275:
                 self.sse_title_label.setText("两市成交额")
-                left_w = max(66, int(title_pt * 6.6))
             else:
                 self.sse_title_label.setText("两市额")
-                left_w = max(44, int(title_pt * 5.0))
-            self.sse_left_box.setFixedWidth(min(left_w, int(win_w * 0.34)))
 
-            amt_pt = max(7.8, min(11.0, 8.2 * s_factor))
+            amt_pt = max(6.8, min(11.0, 8.2 * s_factor))
             amt_font = QFont("Microsoft YaHei UI")
             amt_font.setPointSizeF(amt_pt)
             amt_font.setBold(True)
             self.sse_amt_label.setFont(amt_font)
 
-            sub_pt = max(6.8, min(9.2, 7.2 * s_factor))
+            sub_pt = max(6.0, min(9.2, 7.2 * s_factor))
             sub_font = QFont("Microsoft YaHei UI")
             sub_font.setPointSizeF(sub_pt)
             sub_font.setWeight(QFont.DemiBold)
@@ -738,9 +737,44 @@ class FloatingTickerWindow(QWidget):
             self.sse_diff_label.setVisible(sse_h >= 28)
             self.sse_pred_label.setVisible(sse_h >= 28)
 
-            self.sse_right_box.setFixedWidth(max(62, int(66 * s_factor)))
+            self._fit_sse_box_widths(win_w, pad_x, sse_spacing)
 
         self._set_toolbar_muted(not self._hovered)
+
+    def _fit_sse_box_widths(self, win_w: int | None = None, pad_x: int | None = None, spacing: int | None = None) -> None:
+        """按当前字体和文案真实宽度精确分配底部两市额栏左右宽度，保证极窄尺寸也不裁切文字"""
+        w = max(self.MIN_WIDTH, self.width()) if win_w is None else win_w
+        if pad_x is None:
+            pad_x = self._sse_layout.contentsMargins().left()
+        if spacing is None:
+            spacing = self._sse_layout.spacing()
+
+        fm_title = QFontMetrics(self.sse_title_label.font())
+        fm_diff = QFontMetrics(self.sse_diff_label.font())
+        fm_amt = QFontMetrics(self.sse_amt_label.font())
+        fm_pred = QFontMetrics(self.sse_pred_label.font())
+
+        left_text_w = max(
+            fm_title.horizontalAdvance(self.sse_title_label.text() or "两市额"),
+            fm_diff.horizontalAdvance(self.sse_diff_label.text() or "-999亿"),
+        )
+        right_text_w = max(
+            fm_amt.horizontalAdvance(self.sse_amt_label.text() or "1.00万亿"),
+            fm_pred.horizontalAdvance(self.sse_pred_label.text() or "预1.00万亿"),
+        )
+
+        # 预留 3px 抗锯齿余量，确保最右侧字符（如“亿”）完整显示
+        left_w = left_text_w + 3
+        right_w = right_text_w + 4
+
+        # sse_bar 可用内部宽度 = 窗口宽 - 外边距(4) - 卡片边距(12) - sse边框(2) - 左右内边距
+        inner_w = max(80, w - 18 - pad_x * 2)
+        avail_spark = inner_w - left_w - right_w - spacing * 2
+
+        self.sse_left_box.setFixedWidth(left_w)
+        self.sse_right_box.setFixedWidth(right_w)
+        self.sse_sparkline.setMinimumWidth(0)
+        self.sse_sparkline.setVisible(avail_spark >= 20)
 
     def _apply_window_geometry(self) -> None:
         saved_w = self.cfg.get("window_width")
@@ -1490,6 +1524,7 @@ class FloatingTickerWindow(QWidget):
         else:
             diff_color = "#34D399" if red_up else "#FB7185"
         self._apply_sse_label_colors(amt_color, pred_color, diff_color)
+        self._fit_sse_box_widths()
 
         self.sse_sparkline.set_data(
             prices=turnover.today_cum,
