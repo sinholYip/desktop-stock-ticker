@@ -1,0 +1,287 @@
+from __future__ import annotations
+
+from PySide6.QtCore import QPoint, Qt, QThread, QTimer, Signal
+from PySide6.QtGui import QFont
+from PySide6.QtWidgets import (
+    QDialog,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QPushButton,
+    QVBoxLayout,
+    QWidget,
+)
+
+from market_api import SearchResult, resolve_board_secid, search_stocks
+
+
+class _BoardResolveWorker(QThread):
+    resolved = Signal(dict)
+
+    def __init__(self, stock_info: dict, parent=None) -> None:
+        super().__init__(parent)
+        self._info = dict(stock_info)
+
+    def run(self) -> None:
+        real_secid = resolve_board_secid(self._info["secid"])
+        self._info["secid"] = real_secid
+        if "." in real_secid:
+            self._info["code"] = real_secid.split(".", 1)[1]
+        self.resolved.emit(self._info)
+
+
+class _SearchWorker(QThread):
+    finished_with_results = Signal(int, list)
+
+    def __init__(self, req_id: int, keyword: str, parent=None) -> None:
+        super().__init__(parent)
+        self._req_id = req_id
+        self._keyword = keyword
+
+    def run(self) -> None:
+        results = search_stocks(self._keyword, limit=12)
+        self.finished_with_results.emit(self._req_id, results)
+
+
+class SearchStockDialog(QDialog):
+    """A股 / 港股 / 美股 统一搜索添加/管理弹窗"""
+
+    stock_added = Signal(dict)
+    stock_removed = Signal(str)
+
+    def __init__(self, existing_secids: set[str], parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._existing = set(existing_secids)
+        self._req_seq = 0
+        self._worker: _SearchWorker | None = None
+        self._drag_pos: QPoint | None = None
+
+        self.setWindowFlags(Qt.FramelessWindowHint | Qt.Dialog | Qt.WindowStaysOnTopHint)
+        self.setAttribute(Qt.WA_TranslucentBackground)
+        self.setFixedSize(330, 390)
+
+        self._debounce = QTimer(self)
+        self._debounce.setSingleShot(True)
+        self._debounce.setInterval(260)
+        self._debounce.timeout.connect(self._trigger_search)
+
+        self._build_ui()
+
+    def _build_ui(self) -> None:
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(6, 6, 6, 6)
+
+        card = QFrame(self)
+        card.setObjectName("SearchCard")
+        card.setStyleSheet(
+            """
+            QFrame#SearchCard {
+                background-color: rgba(16, 16, 18, 250);
+                border: 1px solid #2A2A2E;
+                border-radius: 12px;
+            }
+            """
+        )
+        outer.addWidget(card)
+
+        layout = QVBoxLayout(card)
+        layout.setContentsMargins(14, 12, 14, 12)
+        layout.setSpacing(10)
+
+        # 顶栏
+        header = QHBoxLayout()
+        header.setContentsMargins(0, 0, 0, 0)
+        title = QLabel("添加自选（板块 / A股 / 港股 / 美股）", card)
+        title.setFont(QFont("Microsoft YaHei UI", 9, QFont.DemiBold))
+        title.setStyleSheet("color: #E6EDF3; background: transparent;")
+
+        close_btn = QPushButton("×", card)
+        close_btn.setFixedSize(22, 22)
+        close_btn.setCursor(Qt.PointingHandCursor)
+        close_btn.setStyleSheet(
+            """
+            QPushButton {
+                color: #8B949E; background: transparent; border: none;
+                font-size: 16px; border-radius: 5px;
+            }
+            QPushButton:hover {
+                color: #FFFFFF; background: rgba(255, 255, 255, 0.12);
+            }
+            """
+        )
+        close_btn.clicked.connect(self.close)
+
+        header.addWidget(title)
+        header.addStretch()
+        header.addWidget(close_btn)
+        layout.addLayout(header)
+
+        # 搜索输入框
+        self.input_edit = QLineEdit(card)
+        self.input_edit.setPlaceholderText("搜板块或标的：半导体 / 人工智能 / 茅台 / 00700 / NVDA")
+        self.input_edit.setClearButtonEnabled(True)
+        self.input_edit.setFixedHeight(34)
+        self.input_edit.setStyleSheet(
+            """
+            QLineEdit {
+                background-color: #0A0A0B;
+                border: 1px solid #2A2A2E;
+                border-radius: 8px;
+                padding: 0 10px;
+                color: #F2F2F4;
+                font-family: 'Microsoft YaHei UI';
+                font-size: 12px;
+            }
+            QLineEdit:focus {
+                border: 1px solid #52525B;
+                background-color: #0E0E10;
+            }
+            """
+        )
+        self.input_edit.textChanged.connect(self._on_text_changed)
+        self.input_edit.returnPressed.connect(self._on_return_pressed)
+        layout.addWidget(self.input_edit)
+
+        # 状态提示
+        self.status_label = QLabel("支持搜索同花顺行业/概念板块、A股、ETF、指数、港股、美股", card)
+        self.status_label.setStyleSheet(
+            "color: #8B949E; font-size: 11px; font-family: 'Microsoft YaHei UI'; background: transparent;"
+        )
+        layout.addWidget(self.status_label)
+
+        # 搜索结果列表
+        self.list_widget = QListWidget(card)
+        self.list_widget.setStyleSheet(
+            """
+            QListWidget {
+                background-color: #0A0A0B;
+                border: 1px solid rgba(255, 255, 255, 0.05);
+                border-radius: 8px;
+                padding: 3px;
+                outline: none;
+                color: #E5E5E7;
+                font-family: 'Microsoft YaHei UI';
+                font-size: 12px;
+            }
+            QListWidget::item {
+                padding: 7px 8px;
+                border-radius: 6px;
+                margin-bottom: 2px;
+            }
+            QListWidget::item:hover {
+                background-color: #1D1E21;
+            }
+            QListWidget::item:selected {
+                background-color: #26272B;
+                color: #FFFFFF;
+            }
+            QScrollBar:vertical {
+                width: 5px;
+                background: transparent;
+            }
+            QScrollBar::handle:vertical {
+                background: rgba(255, 255, 255, 0.16);
+                border-radius: 2px;
+            }
+            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
+                height: 0px;
+            }
+            """
+        )
+        self.list_widget.itemClicked.connect(self._on_item_clicked)
+        layout.addWidget(self.list_widget, 1)
+
+        self.input_edit.setFocus()
+
+    def _on_text_changed(self, text: str) -> None:
+        if not text.strip():
+            self._debounce.stop()
+            self.list_widget.clear()
+            self.status_label.setText("支持搜索同花顺行业/概念板块、A股、ETF、指数、港股、美股")
+            return
+        self.status_label.setText("搜索中…")
+        self._debounce.start()
+
+    def _trigger_search(self) -> None:
+        kw = self.input_edit.text().strip()
+        if not kw:
+            return
+        self._req_seq += 1
+        req_id = self._req_seq
+        worker = _SearchWorker(req_id, kw, self)
+        worker.finished_with_results.connect(self._on_search_finished)
+        worker.finished.connect(worker.deleteLater)
+        self._worker = worker
+        worker.start()
+
+    def _on_search_finished(self, req_id: int, results: list[SearchResult]) -> None:
+        if req_id != self._req_seq:
+            return
+        self.list_widget.clear()
+        if not results:
+            self.status_label.setText("未找到相关标的，请尝试其他名称或代码")
+            return
+        self.status_label.setText(f"找到 {len(results)} 个结果（点击添加 / 再次点击移除）")
+        for res in results:
+            added = res.secid in self._existing
+            suffix = "   ✓ 已添加（点击移除）" if added else ""
+            text = f"[{res.market}] {res.name}  ({res.code})  ·  {res.type_name}{suffix}"
+            item = QListWidgetItem(text)
+            item.setData(Qt.UserRole, res)
+            self.list_widget.addItem(item)
+
+    def _on_return_pressed(self) -> None:
+        if self.list_widget.count() > 0:
+            first_item = self.list_widget.item(0)
+            if first_item is not None:
+                self._on_item_clicked(first_item)
+
+    def _on_item_clicked(self, item: QListWidgetItem) -> None:
+        res: SearchResult | None = item.data(Qt.UserRole)
+        if not res:
+            return
+        if res.secid in self._existing:
+            self._existing.discard(res.secid)
+            item.setText(f"[{res.market}] {res.name}  ({res.code})  ·  {res.type_name}")
+            self.status_label.setText(f"已从自选移除「{res.name}」")
+            self.stock_removed.emit(res.secid)
+            return
+        self._existing.add(res.secid)
+        item.setText(f"[{res.market}] {res.name}  ({res.code})  ·  {res.type_name}   ✓ 已添加（点击移除）")
+        info = {
+            "secid": res.secid,
+            "name": res.name,
+            "code": res.code,
+            "market": res.market,
+        }
+        if res.secid.startswith("ths_gn."):
+            self.status_label.setText(f"正在接入概念板块「{res.name}」分时…")
+            resolver = _BoardResolveWorker(info, self)
+            resolver.resolved.connect(self._on_board_resolved)
+            resolver.finished.connect(resolver.deleteLater)
+            self._resolver = resolver
+            resolver.start()
+        else:
+            self.status_label.setText(f"已添加「{res.name}」")
+            self.stock_added.emit(info)
+
+    def _on_board_resolved(self, info: dict) -> None:
+        self._existing.add(info["secid"])
+        self.status_label.setText(f"已添加板块「{info['name']}」")
+        self.stock_added.emit(info)
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.LeftButton:
+            self._drag_pos = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+            event.accept()
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        if self._drag_pos is not None and event.buttons() & Qt.LeftButton:
+            self.move(event.globalPosition().toPoint() - self._drag_pos)
+            event.accept()
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        self._drag_pos = None

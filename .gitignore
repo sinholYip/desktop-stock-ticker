@@ -1,0 +1,19 @@
+# Python / 虚拟环境
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+
+# PyInstaller 构建产物
+build/
+dist/
+*.spec
+*.exe
+
+# 本地个人自选与窗口状态配置
+config.json
+
+# 日志与系统文件
+*.log
+.DS_Store
+Thumbs.db

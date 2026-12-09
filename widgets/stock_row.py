@@ -1,0 +1,449 @@
+from __future__ import annotations
+
+from PySide6.QtCore import QPoint, Qt, Signal
+from PySide6.QtGui import QAction, QFont
+from PySide6.QtWidgets import (
+    QHBoxLayout,
+    QLabel,
+    QMenu,
+    QPushButton,
+    QVBoxLayout,
+    QWidget,
+)
+
+from market_api import StockQuote, format_amount, format_volume
+from widgets.sparkline import SparklineWidget
+
+
+# 纯粹黑白灰系徽章：无色偏、高对比银白字 + 暗炭灰胶囊
+MARKET_BADGE_COLORS = {
+    "A": ("#F0F0F3", "rgba(255, 255, 255, 0.18)"),
+    "板": ("#E4E4E7", "rgba(255, 255, 255, 0.16)"),
+    "基": ("#E4E4E7", "rgba(255, 255, 255, 0.16)"),
+    "港": ("#E4E4E7", "rgba(255, 255, 255, 0.16)"),
+    "美": ("#E4E4E7", "rgba(255, 255, 255, 0.16)"),
+    "指": ("#E4E4E7", "rgba(255, 255, 255, 0.16)"),
+}
+
+
+class StockRowWidget(QWidget):
+    """单只股票悬浮展示行：自适应尺寸 + 走势缩略图 + 悬停快捷删除"""
+
+    move_up_requested = Signal(str)
+    move_down_requested = Signal(str)
+    pin_top_requested = Signal(str)
+    remove_requested = Signal(str)
+    drag_started = Signal(str)
+    drag_moved = Signal(str, int)
+    drag_finished = Signal(str)
+
+    def __init__(
+        self,
+        secid: str,
+        name: str,
+        code: str,
+        market: str,
+        minimal_mode: bool = True,
+        red_up: bool = True,
+        full_day_scale: bool = True,
+        stealth_dimmed: bool = False,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.secid = secid
+        self._name = name
+        self._code = code
+        self._market = market
+        self._minimal_mode = minimal_mode
+        self._red_up = red_up
+        self._full_day_scale = full_day_scale
+        self._stealth_dimmed = stealth_dimmed
+        self._last_quote: StockQuote | None = None
+        self._max_name_chars = 4
+        self._row_height = 25
+        self._badge_font_px = 8
+        self._press_global_pos: QPoint | None = None
+        self._is_dragging: bool = False
+
+        self.setObjectName("StockRow")
+        self.setFixedHeight(self._row_height)
+        self.setAttribute(Qt.WA_StyledBackground, True)
+        self.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.customContextMenuRequested.connect(self._show_context_menu)
+
+        self._build_ui()
+        self.apply_mode(minimal_mode, red_up, full_day_scale, stealth_dimmed)
+
+    def _build_ui(self) -> None:
+        self._row_layout = QHBoxLayout(self)
+        self._row_layout.setContentsMargins(6, 1, 6, 1)
+        self._row_layout.setSpacing(5)
+
+        # 左侧：名称 + 极简市场微标
+        self.left_box = QWidget(self)
+        self.left_box.setFixedWidth(68)
+        left_layout = QHBoxLayout(self.left_box)
+        left_layout.setContentsMargins(0, 0, 0, 0)
+        left_layout.setSpacing(3)
+
+        self.badge_label = QLabel(self._market, self.left_box)
+        self.badge_label.setAlignment(Qt.AlignCenter)
+        self.badge_label.setFixedSize(15, 15)
+        self._apply_badge_style(font_px=8)
+
+        self.name_label = QLabel(self._name, self.left_box)
+        self.name_label.setFont(QFont("Microsoft YaHei UI", 8))
+        self.name_label.setStyleSheet("color: #ECEEF6; background: transparent;")
+
+        left_layout.addWidget(self.badge_label, 0, Qt.AlignVCenter)
+        left_layout.addWidget(self.name_label, 1, Qt.AlignVCenter)
+
+        # 中间主角：分时走势缩略图（自适应拉伸）
+        self.sparkline = SparklineWidget(self, series_mode="price")
+
+        # 右侧：涨跌幅 & 现价（纯图模式下隐藏）
+        self.quote_box = QWidget(self)
+        self.quote_box.setFixedWidth(52)
+        quote_layout = QVBoxLayout(self.quote_box)
+        quote_layout.setContentsMargins(0, 0, 0, 0)
+        quote_layout.setSpacing(0)
+
+        self.pct_label = QLabel("--", self.quote_box)
+        self.pct_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        pct_font = QFont("Consolas", 8)
+        pct_font.setBold(True)
+        self.pct_label.setFont(pct_font)
+        self.pct_label.setStyleSheet("color: #8B949E; background: transparent;")
+
+        self.price_label = QLabel("--", self.quote_box)
+        self.price_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.price_label.setFont(QFont("Consolas", 7))
+        self.price_label.setStyleSheet("color: #8B949E; background: transparent;")
+
+        quote_layout.addWidget(self.pct_label)
+        quote_layout.addWidget(self.price_label)
+
+        self._row_layout.addWidget(self.left_box)
+        self._row_layout.addWidget(self.sparkline, 1)
+        self._row_layout.addWidget(self.quote_box)
+
+        # 悬浮快捷删除按钮（浮动在行右上角，不占布局宽度，悬停才显现）
+        self.btn_delete = QPushButton("×", self)
+        self.btn_delete.setFixedSize(16, 16)
+        self.btn_delete.setCursor(Qt.PointingHandCursor)
+        self.btn_delete.setToolTip(f"删除 {self._name}")
+        self.btn_delete.setStyleSheet(
+            """
+            QPushButton {
+                color: rgba(229, 229, 231, 0.72);
+                background-color: rgba(28, 28, 31, 235);
+                border: 1px solid #323236;
+                border-radius: 8px;
+                font-size: 11px;
+                font-weight: 700;
+                padding-bottom: 1px;
+            }
+            QPushButton:hover {
+                color: #FFFFFF;
+                background-color: #E53935;
+                border-color: #E53935;
+            }
+            """
+        )
+        self.btn_delete.clicked.connect(lambda: self.remove_requested.emit(self.secid))
+        self.btn_delete.hide()
+
+        self._apply_row_stylesheet(dragging=False)
+
+    def _apply_row_stylesheet(self, dragging: bool = False) -> None:
+        if dragging:
+            self.setStyleSheet(
+                """
+                QWidget#StockRow {
+                    background-color: rgba(34, 34, 38, 230);
+                    border: 1px solid rgba(255, 255, 255, 0.24);
+                    border-radius: 6px;
+                }
+                """
+            )
+        else:
+            self.setStyleSheet(
+                """
+                QWidget#StockRow {
+                    background-color: transparent;
+                    border: 1px solid transparent;
+                    border-radius: 6px;
+                }
+                QWidget#StockRow:hover {
+                    background-color: rgba(255, 255, 255, 0.055);
+                }
+                """
+            )
+
+    def set_dragging(self, active: bool) -> None:
+        self._is_dragging = active
+        self._apply_row_stylesheet(dragging=active)
+        if active:
+            self.btn_delete.hide()
+            self.setCursor(Qt.ClosedHandCursor)
+            self.raise_()
+        else:
+            self.unsetCursor()
+
+    def _apply_badge_style(self, font_px: int | None = None) -> None:
+        if font_px is not None:
+            self._badge_font_px = font_px
+        px = self._badge_font_px
+        if self._stealth_dimmed:
+            fg, border = "#7A7A80", "rgba(255, 255, 255, 0.09)"
+        else:
+            fg, border = MARKET_BADGE_COLORS.get(self._market, ("#EBEBEF", "rgba(255, 255, 255, 0.16)"))
+        self.badge_label.setStyleSheet(
+            f"color: {fg}; background-color: rgba(26, 26, 30, 235); "
+            f"border: 1px solid {border}; border-radius: 4px; "
+            f"font-size: {px}px; font-weight: 600; font-family: 'Microsoft YaHei UI';"
+        )
+        if hasattr(self, "name_label"):
+            self.name_label.setStyleSheet("color: #F2F2F5; background: transparent;")
+
+    def apply_scale(self, row_height: int, window_width: int) -> None:
+        """根据窗口当前宽高响应式调整行高、字号、徽标与名称宽度"""
+        self._row_height = max(22, min(68, row_height))
+        self.setFixedHeight(self._row_height)
+
+        # 结合行高与宽度计算柔和缩放因子（1.0 为迷你默认基准）
+        h_factor = self._row_height / 25.0
+        w_factor = window_width / (200.0 if self._minimal_mode else 252.0)
+        scale = max(0.85, min(1.55, min(h_factor, max(0.95, w_factor))))
+
+        pad_x = max(5, int(6 * scale))
+        pad_y = max(1, int(2 * scale))
+        self._row_layout.setContentsMargins(pad_x, pad_y, pad_x, pad_y)
+        self._row_layout.setSpacing(max(4, int(5 * scale)))
+
+        # 徽标与名称字号自适应
+        badge_sz = max(14, min(20, int(15 * scale)))
+        self.badge_label.setFixedSize(badge_sz, badge_sz)
+        self._apply_badge_style(font_px=max(7, min(11, int(8 * scale))))
+
+        name_pt = max(7.5, min(11.5, 8.0 * scale))
+        name_font = QFont("Microsoft YaHei UI")
+        name_font.setPointSizeF(name_pt)
+        name_font.setWeight(QFont.Medium if scale >= 1.15 else QFont.Normal)
+        self.name_label.setFont(name_font)
+
+        # 宽度足够时显示更多汉字
+        if window_width >= 330:
+            self._max_name_chars = 7
+        elif window_width >= 260:
+            self._max_name_chars = 5
+        else:
+            self._max_name_chars = 4
+
+        left_w = int(badge_sz + 8 + ((self._max_name_chars + 0.6) * name_pt * 1.38))
+        max_left = int(window_width * (0.46 if self._minimal_mode else 0.38))
+        self.left_box.setFixedWidth(max(62, min(left_w, max_left)))
+
+        # 右侧价格/涨跌幅字号自适应
+        pct_pt = max(7.5, min(11.0, 8.0 * scale))
+        pct_font = QFont("Consolas")
+        pct_font.setPointSizeF(pct_pt)
+        pct_font.setBold(True)
+        self.pct_label.setFont(pct_font)
+
+        price_pt = max(6.8, min(9.5, 7.0 * scale))
+        price_font = QFont("Consolas")
+        price_font.setPointSizeF(price_pt)
+        self.price_label.setFont(price_font)
+        # 行高非常紧时隐藏第二行现价仅留涨跌幅，拉高后双行都显示
+        self.price_label.setVisible(self._row_height >= 24)
+        self.quote_box.setFixedWidth(max(48, int(52 * scale)))
+
+        self.name_label.setText(self._elide_name(self._name))
+        self._position_delete_button()
+
+    def _position_delete_button(self) -> None:
+        btn_sz = self.btn_delete.width()
+        x = max(2, self.width() - btn_sz - 4)
+        y = max(1, (self.height() - btn_sz) // 2)
+        self.btn_delete.move(x, y)
+        self.btn_delete.raise_()
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._position_delete_button()
+
+    def enterEvent(self, event) -> None:  # noqa: N802
+        if not self._is_dragging:
+            self._position_delete_button()
+            self.btn_delete.show()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        self.btn_delete.hide()
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.LeftButton:
+            self._press_global_pos = event.globalPosition().toPoint()
+            self._is_dragging = False
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        if self._press_global_pos is not None and event.buttons() & Qt.LeftButton:
+            cur_global = event.globalPosition().toPoint()
+            if not self._is_dragging:
+                if abs(cur_global.y() - self._press_global_pos.y()) >= 5:
+                    self.set_dragging(True)
+                    self.drag_started.emit(self.secid)
+            if self._is_dragging:
+                self.drag_moved.emit(self.secid, cur_global.y())
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.LeftButton and self._press_global_pos is not None:
+            was_dragging = self._is_dragging
+            self._press_global_pos = None
+            if was_dragging:
+                self.set_dragging(False)
+                self.drag_finished.emit(self.secid)
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def _elide_name(self, text: str) -> str:
+        if len(text) > self._max_name_chars:
+            return text[: self._max_name_chars] + "…"
+        return text
+
+    def _color_for_change(self, change: float) -> str:
+        if abs(change) < 1e-9:
+            return "#8B949E"
+        if self._stealth_dimmed:
+            return "#94A3B8" if change > 0 else "#6E7681"
+        is_up = change > 0
+        if self._red_up:
+            return "#FF4D5A" if is_up else "#00C48C"
+        return "#00C48C" if is_up else "#FF4D5A"
+
+    def update_quote(self, quote: StockQuote) -> None:
+        if quote.error and self._last_quote is not None:
+            return
+
+        self._last_quote = quote
+        if quote.name:
+            self._name = quote.name
+            self.name_label.setText(self._elide_name(quote.name))
+            self.btn_delete.setToolTip(f"删除 {quote.name}")
+        if quote.code:
+            self._code = quote.code
+
+        self.sparkline.set_data(
+            prices=quote.trends,
+            pre_close=quote.pre_close,
+            trends_total=quote.trends_total,
+            red_up=self._red_up,
+            full_day_scale=self._full_day_scale,
+            volumes=quote.volumes,
+            stealth_dimmed=self._stealth_dimmed,
+        )
+        self._refresh_quote_labels()
+
+    def _refresh_quote_labels(self) -> None:
+        self.name_label.setText(self._elide_name(self._name))
+        q = self._last_quote
+        if not q or q.price <= 0:
+            self.pct_label.setText("--")
+            self.price_label.setText("--")
+            self.setToolTip(f"{self._name} ({self._code})\n等待行情数据…")
+            return
+
+        dec = 3 if (q.decimal >= 3 and q.price < 10) else 2
+        sign = "+" if q.change > 0 else ""
+        color = self._color_for_change(q.change)
+
+        self.pct_label.setText(f"{sign}{q.change_pct:.2f}%")
+        self.pct_label.setStyleSheet(f"color: {color}; background: transparent;")
+
+        self.price_label.setText(f"{q.price:.{dec}f}")
+        self.price_label.setStyleSheet("color: #B4B4BC; background: transparent;")
+
+        tip_lines = [
+            f"{q.name} ({q.code}) [{q.market}]",
+            f"现价：{q.price:.{dec}f}   涨跌：{sign}{q.change:.{dec}f} ({sign}{q.change_pct:.2f}%)",
+            f"昨收：{q.pre_close:.{dec}f}",
+        ]
+        if q.high > 0 and q.low > 0:
+            tip_lines.append(f"最高：{q.high:.{dec}f}   最低：{q.low:.{dec}f}")
+        if q.total_amount > 0:
+            amt_txt = format_amount(q.total_amount)
+            vol_txt = format_volume(q.total_volume, q.market)
+            tip_lines.append(f"成交额：{amt_txt}   成交量：{vol_txt}")
+        if q.last_time:
+            tip_lines.append(f"分时：{q.last_time}")
+        self.setToolTip("\n".join(tip_lines))
+
+    def apply_mode(
+        self,
+        minimal_mode: bool,
+        red_up: bool,
+        full_day_scale: bool,
+        stealth_dimmed: bool = False,
+    ) -> None:
+        self._minimal_mode = minimal_mode
+        self._red_up = red_up
+        self._full_day_scale = full_day_scale
+        self._stealth_dimmed = stealth_dimmed
+        self.quote_box.setVisible(not minimal_mode)
+        self._apply_row_stylesheet(dragging=self._is_dragging)
+        self._apply_badge_style()
+        self.sparkline.set_style_options(
+            red_up=red_up,
+            full_day_scale=full_day_scale,
+            stealth_dimmed=stealth_dimmed,
+        )
+        self._refresh_quote_labels()
+
+    def _show_context_menu(self, pos) -> None:
+        menu = QMenu(self)
+        menu.setStyleSheet(
+            """
+            QMenu {
+                background-color: #141416;
+                color: #E5E5E7;
+                border: 1px solid #2A2A2E;
+                border-radius: 8px;
+                padding: 4px;
+                font-family: 'Microsoft YaHei UI';
+                font-size: 12px;
+            }
+            QMenu::item {
+                padding: 5px 16px;
+                border-radius: 5px;
+            }
+            QMenu::item:selected {
+                background-color: #242428;
+            }
+            """
+        )
+
+        act_pin = QAction("置顶此股票", menu)
+        act_up = QAction("上移一位", menu)
+        act_down = QAction("下移一位", menu)
+        act_remove = QAction(f"删除 {self._name}", menu)
+
+        act_pin.triggered.connect(lambda: self.pin_top_requested.emit(self.secid))
+        act_up.triggered.connect(lambda: self.move_up_requested.emit(self.secid))
+        act_down.triggered.connect(lambda: self.move_down_requested.emit(self.secid))
+        act_remove.triggered.connect(lambda: self.remove_requested.emit(self.secid))
+
+        menu.addAction(act_pin)
+        menu.addAction(act_up)
+        menu.addAction(act_down)
+        menu.addSeparator()
+        menu.addAction(act_remove)
+        menu.exec(self.mapToGlobal(pos))
