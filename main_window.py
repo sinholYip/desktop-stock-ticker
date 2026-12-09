@@ -31,7 +31,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from config import load_config, save_config
+from config import DEFAULT_HOTKEYS, load_config, save_config
 from market_api import (
     MarketTurnover,
     SSE_SECID,
@@ -40,7 +40,8 @@ from market_api import (
     fetch_market_turnover,
     format_amount,
 )
-from widgets.hotkey import MOD_ALT, VK_P, VK_Q, WindowsHotkeyFilter
+from widgets.hotkey import WindowsHotkeyFilter
+from widgets.hotkey_dialog import HotkeySettingsDialog
 from widgets.search_dialog import SearchStockDialog
 from widgets.sparkline import SparklineWidget
 from widgets.stock_row import StockRowWidget
@@ -743,9 +744,11 @@ class FloatingTickerWindow(QWidget):
                 style &= ~WS_EX_TRANSPARENT
             user32.SetWindowLongW(hwnd, GWL_EXSTYLE, style)
         if enabled and hasattr(self, "tray_icon"):
+            pt_hk = self._get_hotkey("toggle_click_through")
+            hk_hint = f"按 {pt_hk} 或" if pt_hk else ""
             self.tray_icon.showMessage(
                 "看盘小助手",
-                "已开启鼠标穿透模式，按 Alt+P 或右键系统托盘图标可随时解除。",
+                f"已开启鼠标穿透模式，{hk_hint}右键系统托盘图标可随时解除。",
                 QSystemTrayIcon.Information,
                 2500,
             )
@@ -754,21 +757,104 @@ class FloatingTickerWindow(QWidget):
     def toggle_click_through(self) -> None:
         self._apply_click_through(not bool(self.cfg.get("click_through", False)))
 
+    def _get_hotkey(self, key_id: str) -> str:
+        hotkeys = self.cfg.get("hotkeys")
+        if isinstance(hotkeys, dict):
+            return str(hotkeys.get(key_id, "") or "").strip()
+        return DEFAULT_HOTKEYS.get(key_id, "")
+
+    def _update_hotkey_tooltips(self) -> None:
+        vis_hk = self._get_hotkey("toggle_visibility")
+        pt_hk = self._get_hotkey("toggle_click_through")
+        min_hk = self._get_hotkey("toggle_minimal")
+        self.btn_hide.setToolTip(
+            f"隐藏到托盘（{vis_hk} 老板键）" if vis_hk else "隐藏到托盘"
+        )
+        self.btn_mode.setToolTip(
+            f"切换「纯图模式」/「带价格模式」（{min_hk}）"
+            if min_hk
+            else "切换「纯图模式（仅名称+走势图）」/「带价格模式」"
+        )
+        if hasattr(self, "tray_icon"):
+            parts = []
+            if vis_hk:
+                parts.append(f"{vis_hk} 显隐")
+            if pt_hk:
+                parts.append(f"{pt_hk} 穿透开关")
+            suffix = f"（{' / '.join(parts)}）" if parts else "（单击显隐）"
+            self.tray_icon.setToolTip(f"看盘小助手{suffix}")
+
     def _setup_tray(self) -> None:
         self.tray_icon = QSystemTrayIcon(create_tray_icon(), self)
-        self.tray_icon.setToolTip("看盘小助手（Alt+Q 显隐 / Alt+P 穿透开关）")
         self.tray_icon.activated.connect(self._on_tray_activated)
         self.tray_icon.setContextMenu(self._build_context_menu(for_tray=True))
+        self._update_hotkey_tooltips()
         self.tray_icon.show()
 
     def _setup_hotkey(self) -> None:
         self._hotkey_filter = WindowsHotkeyFilter()
-        ok1 = self._hotkey_filter.register(1001, MOD_ALT, VK_Q, self.toggle_visibility)
-        ok2 = self._hotkey_filter.register(1002, MOD_ALT, VK_P, self.toggle_click_through)
-        if ok1 or ok2:
-            app = QApplication.instance()
-            if app is not None:
-                app.installNativeEventFilter(self._hotkey_filter)
+        app = QApplication.instance()
+        if app is not None:
+            app.installNativeEventFilter(self._hotkey_filter)
+        self._register_hotkeys(self.cfg.get("hotkeys", DEFAULT_HOTKEYS))
+
+    def _register_hotkeys(self, hotkey_map: dict[str, str]) -> list[str]:
+        """重新注册所有全局快捷键，返回注册失败（被系统占用）的 key_id 列表"""
+        if not hasattr(self, "_hotkey_filter"):
+            return []
+        self._hotkey_filter.unregister_all()
+        action_specs = [
+            (1001, "toggle_visibility", self.toggle_visibility),
+            (1002, "toggle_click_through", self.toggle_click_through),
+            (1003, "toggle_minimal", self.toggle_minimal_mode),
+            (1004, "toggle_pin", self.toggle_always_on_top),
+        ]
+        failed: list[str] = []
+        for hid, key_id, cb in action_specs:
+            sc = str(hotkey_map.get(key_id, "") or "").strip()
+            if not sc:
+                continue
+            if not self._hotkey_filter.register_shortcut(hid, sc, cb):
+                failed.append(key_id)
+        return failed
+
+    def open_hotkey_dialog(self) -> None:
+        # 打开录制窗口前先暂停全局热键，避免录制已绑定按键时误触老板键/穿透
+        if hasattr(self, "_hotkey_filter"):
+            self._hotkey_filter.unregister_all()
+
+        saved_before = dict(self.cfg.get("hotkeys", DEFAULT_HOTKEYS))
+
+        def _try_apply(new_map: dict[str, str]) -> list[str]:
+            failed = self._register_hotkeys(new_map)
+            if failed:
+                self._hotkey_filter.unregister_all()
+                return failed
+            self.cfg["hotkeys"] = dict(new_map)
+            save_config(self.cfg)
+            self._update_hotkey_tooltips()
+            self._sync_tray_menu()
+            return []
+
+        dlg = HotkeySettingsDialog(
+            current_hotkeys=saved_before,
+            apply_callback=_try_apply,
+            parent=self,
+        )
+        screen = QApplication.screenAt(self.frameGeometry().center()) or QApplication.primaryScreen()
+        if screen:
+            avail = screen.availableGeometry()
+            if self.x() - dlg.width() - 10 >= avail.left():
+                dlg.move(self.x() - dlg.width() - 10, max(avail.top(), min(self.y(), avail.bottom() - dlg.height())))
+            else:
+                dlg.move(
+                    min(self.x() + self.width() + 10, avail.right() - dlg.width()),
+                    max(avail.top(), min(self.y(), avail.bottom() - dlg.height())),
+                )
+
+        if dlg.exec() != HotkeySettingsDialog.Accepted:
+            # 用户取消，恢复原先的热键绑定
+            self._register_hotkeys(saved_before)
 
     def _on_tray_activated(self, reason) -> None:
         if reason in (QSystemTrayIcon.Trigger, QSystemTrayIcon.DoubleClick):
@@ -816,8 +902,10 @@ class FloatingTickerWindow(QWidget):
             """
         )
 
+        vis_hk = self._get_hotkey("toggle_visibility")
         if for_tray:
-            act_toggle = QAction("显示 / 隐藏 (Alt+Q)", menu)
+            label = f"显示 / 隐藏 ({vis_hk})" if vis_hk else "显示 / 隐藏"
+            act_toggle = QAction(label, menu)
             act_toggle.triggered.connect(self.toggle_visibility)
             menu.addAction(act_toggle)
 
@@ -896,17 +984,25 @@ class FloatingTickerWindow(QWidget):
 
         menu.addSeparator()
 
-        act_top = QAction("强制置顶 (Pin)", menu)
+        pin_hk = self._get_hotkey("toggle_pin")
+        pin_label = f"强制置顶 Pin ({pin_hk})" if pin_hk else "强制置顶 (Pin)"
+        act_top = QAction(pin_label, menu)
         act_top.setCheckable(True)
         act_top.setChecked(bool(self.cfg.get("always_on_top", True)))
         act_top.triggered.connect(self.toggle_always_on_top)
         menu.addAction(act_top)
 
-        act_pass = QAction("鼠标穿透（Alt+P 一键开关/解除）", menu)
+        pt_hk = self._get_hotkey("toggle_click_through")
+        pt_label = f"鼠标穿透 ({pt_hk} 一键开关/解除)" if pt_hk else "鼠标穿透（右键托盘解除）"
+        act_pass = QAction(pt_label, menu)
         act_pass.setCheckable(True)
         act_pass.setChecked(bool(self.cfg.get("click_through", False)))
         act_pass.triggered.connect(lambda checked: self._apply_click_through(checked))
         menu.addAction(act_pass)
+
+        act_hotkeys = QAction("快捷键设置…", menu)
+        act_hotkeys.triggered.connect(self.open_hotkey_dialog)
+        menu.addAction(act_hotkeys)
 
         menu.addSeparator()
 

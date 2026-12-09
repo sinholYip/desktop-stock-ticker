@@ -18,6 +18,13 @@ DEFAULT_STOCKS = [
     {"secid": "105.NVDA", "name": "英伟达", "code": "NVDA", "market": "美"},
 ]
 
+DEFAULT_HOTKEYS: dict[str, str] = {
+    "toggle_visibility": "Alt+Q",
+    "toggle_click_through": "Alt+P",
+    "toggle_minimal": "",
+    "toggle_pin": "",
+}
+
 DEFAULT_CONFIG: dict[str, Any] = {
     "stocks": DEFAULT_STOCKS,
     "opacity": 0.86,
@@ -28,6 +35,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "red_up": True,  # True: 红涨绿跌（A股习惯）；False: 绿涨红跌（美股习惯）
     "full_day_scale": True,  # True: 按当日总交易时长比例绘制；False: 走势横向铺满
     "show_sse_volume": True,  # 是否在底部显示上证指数实时成交量栏
+    "hotkeys": DEFAULT_HOTKEYS,
     "refresh_seconds": 5,
     "window_x": None,
     "window_y": None,
@@ -48,6 +56,13 @@ def load_config() -> dict[str, Any]:
             pass
     if not isinstance(cfg.get("stocks"), list):
         cfg["stocks"] = json.loads(json.dumps(DEFAULT_STOCKS))
+    merged_hk = dict(DEFAULT_HOTKEYS)
+    if isinstance(cfg.get("hotkeys"), dict):
+        for k in DEFAULT_HOTKEYS:
+            val = cfg["hotkeys"].get(k)
+            if isinstance(val, str):
+                merged_hk[k] = val.strip()
+    cfg["hotkeys"] = merged_hk
     return cfg
 
 
