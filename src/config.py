@@ -2,6 +2,7 @@ import copy
 import json
 import os
 import sys
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -37,8 +38,33 @@ DEFAULT_STOCKS = [
     {"secid": "1.600519", "name": "贵州茅台", "code": "600519", "market": "A"},
     {"secid": "0.300750", "name": "宁德时代", "code": "300750", "market": "A"},
     {"secid": "116.00700", "name": "腾讯控股", "code": "00700", "market": "港"},
-    {"secid": "105.AAPL", "name": "苹果", "code": "AAPL", "market": "美"},
-    {"secid": "105.NVDA", "name": "英伟达", "code": "NVDA", "market": "美"},
+]
+
+DEFAULT_GROUPS: list[dict[str, Any]] = [
+    {
+        "id": "cn",
+        "name": "A股",
+        "schedule": "cn",  # "cn" | "us" | "none"
+        "stocks": copy.deepcopy(DEFAULT_STOCKS),
+    },
+    {
+        "id": "board",
+        "name": "板块",
+        "schedule": "none",
+        "stocks": [
+            {"secid": "ths.881155", "name": "银行", "code": "881155", "market": "板"},
+            {"secid": "ths.881157", "name": "证券", "code": "881157", "market": "板"},
+        ],
+    },
+    {
+        "id": "us",
+        "name": "美股",
+        "schedule": "us",
+        "stocks": [
+            {"secid": "105.AAPL", "name": "苹果", "code": "AAPL", "market": "美"},
+            {"secid": "105.NVDA", "name": "英伟达", "code": "NVDA", "market": "美"},
+        ],
+    },
 ]
 
 DEFAULT_HOTKEYS: dict[str, str] = {
@@ -49,15 +75,23 @@ DEFAULT_HOTKEYS: dict[str, str] = {
 }
 
 DEFAULT_CONFIG: dict[str, Any] = {
-    "stocks": DEFAULT_STOCKS,
+    "stocks": copy.deepcopy(DEFAULT_STOCKS),
+    "groups": copy.deepcopy(DEFAULT_GROUPS),
+    "active_group_id": "cn",
+    "auto_switch_group": True,  # 按交易时段自动切换分组（白天 A/港股，夜间美股）
     "opacity": 0.86,
     "always_on_top": True,
     "click_through": False,
+    "edge_auto_hide": True,  # 拖到屏幕左/右/上边缘自动吸附并缩成极细暗条
+    "docked_edge": None,  # None | "left" | "right" | "top"
     "minimal_mode": True,  # True: 仅显示 股票名称 + 走势缩略图；False: 额外显示现价与涨跌幅
     "stealth_color": False,  # True: 摸鱼伪装低饱和色（鼠标移入恢复红绿）
     "red_up": True,  # True: 红涨绿跌（A股习惯）；False: 绿涨红跌（美股习惯）
-    "full_day_scale": True,  # True: 按当日总交易时长比例绘制；False: 走势横向铺满
-    "show_sse_volume": True,  # 是否在底部显示上证指数实时成交量栏
+    "full_day_scale": True,  # 底部两市成交额按全天进度对比昨日
+    "stock_full_day_scale": False,  # False(默认): 个股分时横向铺满无右侧大空白；True: 按全天进度留白
+    "show_vwap": True,  # True: 显示分时均价线（VWAP）
+    "fixed_amplitude_scale": False,  # False(默认): 自适应铺满清晰展示波动；True: 固定软刻度压平小波动
+    "show_sse_volume": True,  # 是否在底部显示两市成交额走势栏
     "hotkeys": DEFAULT_HOTKEYS,
     "refresh_seconds": 5,
     "window_x": None,
@@ -67,18 +101,98 @@ DEFAULT_CONFIG: dict[str, Any] = {
 }
 
 
+def new_group_id() -> str:
+    return f"g_{uuid.uuid4().hex[:6]}"
+
+
+def ensure_groups(cfg: dict[str, Any], had_saved_groups: bool = True) -> None:
+    """规范化分组数据，兼容旧版单列表 config.json 无损迁移。"""
+    raw_groups = cfg.get("groups")
+    valid_groups: list[dict[str, Any]] = []
+
+    if had_saved_groups and isinstance(raw_groups, list):
+        seen_ids: set[str] = set()
+        for g in raw_groups:
+            if not isinstance(g, dict):
+                continue
+            gid = str(g.get("id") or new_group_id()).strip()
+            if gid in seen_ids:
+                gid = new_group_id()
+            seen_ids.add(gid)
+            name = str(g.get("name") or "自选").strip()[:8] or "自选"
+            schedule = str(g.get("schedule") or "none").strip()
+            if schedule not in ("cn", "us", "none"):
+                schedule = "none"
+            stocks = g.get("stocks")
+            if not isinstance(stocks, list):
+                stocks = []
+            valid_groups.append(
+                {
+                    "id": gid,
+                    "name": name,
+                    "schedule": schedule,
+                    "stocks": stocks,
+                }
+            )
+
+    if not valid_groups:
+        # 从旧版单列表无损迁移：保留用户全部原有自选在主分组「A股」，并附带空「美股」分组方便按需添加
+        legacy_stocks = cfg.get("stocks")
+        if not isinstance(legacy_stocks, list):
+            legacy_stocks = copy.deepcopy(DEFAULT_STOCKS)
+        valid_groups = [
+            {"id": "cn", "name": "A股", "schedule": "cn", "stocks": legacy_stocks},
+            {"id": "us", "name": "美股", "schedule": "us", "stocks": []},
+        ]
+
+    cfg["groups"] = valid_groups
+    active_id = str(cfg.get("active_group_id") or "")
+    if not any(g["id"] == active_id for g in valid_groups):
+        cfg["active_group_id"] = valid_groups[0]["id"]
+    sync_active_stocks(cfg)
+
+
+def get_active_group(cfg: dict[str, Any]) -> dict[str, Any]:
+    groups = cfg.get("groups")
+    if not isinstance(groups, list) or not groups:
+        ensure_groups(cfg, had_saved_groups=False)
+        groups = cfg["groups"]
+    active_id = cfg.get("active_group_id")
+    for g in groups:
+        if g.get("id") == active_id:
+            return g
+    cfg["active_group_id"] = groups[0]["id"]
+    return groups[0]
+
+
+def sync_active_stocks(cfg: dict[str, Any]) -> list[dict[str, Any]]:
+    group = get_active_group(cfg)
+    stocks = group.get("stocks")
+    if not isinstance(stocks, list):
+        stocks = []
+        group["stocks"] = stocks
+    cfg["stocks"] = stocks
+    return stocks
+
+
 def load_config() -> dict[str, Any]:
     cfg = copy.deepcopy(DEFAULT_CONFIG)
-    if CONFIG_PATH.exists():
+    had_saved_groups = False
+    has_saved_file = CONFIG_PATH.exists()
+    if has_saved_file:
         try:
             with CONFIG_PATH.open("r", encoding="utf-8") as f:
                 saved = json.load(f)
             if isinstance(saved, dict):
+                had_saved_groups = isinstance(saved.get("groups"), list) and len(saved["groups"]) > 0
                 cfg.update(saved)
         except Exception:
             pass
-    if not isinstance(cfg.get("stocks"), list):
-        cfg["stocks"] = copy.deepcopy(DEFAULT_STOCKS)
+    if not has_saved_file:
+        had_saved_groups = True
+
+    ensure_groups(cfg, had_saved_groups=had_saved_groups)
+
     merged_hk = dict(DEFAULT_HOTKEYS)
     if isinstance(cfg.get("hotkeys"), dict):
         for k in DEFAULT_HOTKEYS:
@@ -86,10 +200,14 @@ def load_config() -> dict[str, Any]:
             if isinstance(val, str):
                 merged_hk[k] = val.strip()
     cfg["hotkeys"] = merged_hk
+
+    if cfg.get("docked_edge") not in (None, "left", "right", "top"):
+        cfg["docked_edge"] = None
     return cfg
 
 
 def save_config(cfg: dict[str, Any]) -> None:
+    sync_active_stocks(cfg)
     tmp_path = CONFIG_PATH.with_suffix(".json.tmp")
     try:
         CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)

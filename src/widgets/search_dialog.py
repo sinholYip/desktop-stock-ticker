@@ -15,14 +15,15 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from market_api import SearchResult, resolve_board_secid, search_stocks
+from market_api import SearchResult, get_cached_board_secid, resolve_board_secid, search_stocks
 
 
 class _BoardResolveWorker(QThread):
-    resolved = Signal(dict)
+    resolved = Signal(str, dict)  # (original_secid, resolved_stock_info)
 
-    def __init__(self, stock_info: dict, parent=None) -> None:
+    def __init__(self, orig_secid: str, stock_info: dict, parent=None) -> None:
         super().__init__(parent)
+        self._orig_secid = orig_secid
         self._info = dict(stock_info)
 
     def run(self) -> None:
@@ -30,7 +31,7 @@ class _BoardResolveWorker(QThread):
         self._info["secid"] = real_secid
         if "." in real_secid:
             self._info["code"] = real_secid.split(".", 1)[1]
-        self.resolved.emit(self._info)
+        self.resolved.emit(self._orig_secid, self._info)
 
 
 class _SearchWorker(QThread):
@@ -52,9 +53,19 @@ class SearchStockDialog(QDialog):
     stock_added = Signal(dict)
     stock_removed = Signal(str)
 
-    def __init__(self, existing_secids: set[str], parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        existing_secids: set[str],
+        existing_board_names: dict[str, str] | None = None,
+        group_name: str = "",
+        parent: QWidget | None = None,
+    ) -> None:
         super().__init__(parent)
         self._existing = set(existing_secids)
+        self._board_name_to_secid: dict[str, str] = dict(existing_board_names or {})
+        self._gn_to_real_secid: dict[str, str] = {}
+        self._pending_gn: set[str] = set()
+        self._group_name = group_name.strip()
         self._req_seq = 0
         self._active_workers: set[QThread] = set()
         self._drag_pos: QPoint | None = None
@@ -94,7 +105,12 @@ class SearchStockDialog(QDialog):
         # 顶栏
         header = QHBoxLayout()
         header.setContentsMargins(0, 0, 0, 0)
-        title = QLabel("添加自选（板块 / A股 / 港股 / 美股）", card)
+        title_txt = (
+            f"添加自选 →「{self._group_name}」"
+            if self._group_name
+            else "添加自选（板块 / A股 / 港股 / 美股）"
+        )
+        title = QLabel(title_txt, card)
         title.setFont(QFont("Microsoft YaHei UI", 9, QFont.DemiBold))
         title.setStyleSheet("color: #E6EDF3; background: transparent;")
 
@@ -225,6 +241,19 @@ class SearchStockDialog(QDialog):
         self._track_worker(worker)
         worker.start()
 
+    def _find_existing_secid(self, res: SearchResult) -> str | None:
+        """定位该搜索结果在当前分组中对应的真实 secid（兼容概念板块 ths_gn -> ths.88xxxx 映射）。"""
+        if res.secid in self._existing:
+            return res.secid
+        mapped = self._gn_to_real_secid.get(res.secid) or get_cached_board_secid(res.secid)
+        if mapped in self._existing:
+            return mapped
+        if res.market == "板":
+            by_name = self._board_name_to_secid.get(res.name)
+            if by_name and by_name in self._existing:
+                return by_name
+        return None
+
     def _on_search_finished(self, req_id: int, results: list[SearchResult]) -> None:
         if req_id != self._req_seq:
             return
@@ -234,7 +263,7 @@ class SearchStockDialog(QDialog):
             return
         self.status_label.setText(f"找到 {len(results)} 个结果（点击添加 / 再次点击移除）")
         for res in results:
-            added = res.secid in self._existing
+            added = self._find_existing_secid(res) is not None or res.secid in self._pending_gn
             suffix = "   ✓ 已添加（点击移除）" if added else ""
             text = f"[{res.market}] {res.name}  ({res.code})  ·  {res.type_name}{suffix}"
             item = QListWidgetItem(text)
@@ -251,13 +280,19 @@ class SearchStockDialog(QDialog):
         res: SearchResult | None = item.data(Qt.UserRole)
         if not res:
             return
-        if res.secid in self._existing:
+        if res.secid in self._pending_gn:
+            return
+        existing_sid = self._find_existing_secid(res)
+        if existing_sid is not None:
+            self._existing.discard(existing_sid)
             self._existing.discard(res.secid)
+            if res.market == "板" and self._board_name_to_secid.get(res.name) == existing_sid:
+                self._board_name_to_secid.pop(res.name, None)
             item.setText(f"[{res.market}] {res.name}  ({res.code})  ·  {res.type_name}")
             self.status_label.setText(f"已从自选移除「{res.name}」")
-            self.stock_removed.emit(res.secid)
+            self.stock_removed.emit(existing_sid)
             return
-        self._existing.add(res.secid)
+
         item.setText(f"[{res.market}] {res.name}  ({res.code})  ·  {res.type_name}   ✓ 已添加（点击移除）")
         info = {
             "secid": res.secid,
@@ -266,12 +301,26 @@ class SearchStockDialog(QDialog):
             "market": res.market,
         }
         if res.secid.startswith("ths_gn."):
+            cached_real = get_cached_board_secid(res.secid)
+            if cached_real != res.secid:
+                info["secid"] = cached_real
+                info["code"] = cached_real.split(".", 1)[1]
+                self._gn_to_real_secid[res.secid] = cached_real
+                self._existing.add(cached_real)
+                self._board_name_to_secid[res.name] = cached_real
+                self.status_label.setText(f"已添加板块「{res.name}」")
+                self.stock_added.emit(info)
+                return
+            self._pending_gn.add(res.secid)
             self.status_label.setText(f"正在接入概念板块「{res.name}」分时…")
-            resolver = _BoardResolveWorker(info)
+            resolver = _BoardResolveWorker(res.secid, info)
             resolver.resolved.connect(self._on_board_resolved)
             self._track_worker(resolver)
             resolver.start()
         else:
+            self._existing.add(res.secid)
+            if res.market == "板":
+                self._board_name_to_secid[res.name] = res.secid
             self.status_label.setText(f"已添加「{res.name}」")
             self.stock_added.emit(info)
 
@@ -285,8 +334,15 @@ class SearchStockDialog(QDialog):
                 pass
         super().closeEvent(event)
 
-    def _on_board_resolved(self, info: dict) -> None:
-        self._existing.add(info["secid"])
+    def _on_board_resolved(self, orig_secid: str, info: dict) -> None:
+        self._pending_gn.discard(orig_secid)
+        real_sid = info["secid"]
+        self._gn_to_real_secid[orig_secid] = real_sid
+        if real_sid in self._existing:
+            self.status_label.setText(f"板块「{info['name']}」已在自选中")
+            return
+        self._existing.add(real_sid)
+        self._board_name_to_secid[info["name"]] = real_sid
         self.status_label.setText(f"已添加板块「{info['name']}」")
         self.stock_added.emit(info)
 

@@ -5,7 +5,19 @@ import sys
 import time
 from datetime import datetime
 
-from PySide6.QtCore import QEvent, QPoint, QRect, QRectF, QSize, Qt, QThread, QTimer, Signal
+from PySide6.QtCore import (
+    QEasingCurve,
+    QEvent,
+    QPoint,
+    QRect,
+    QRectF,
+    QSize,
+    Qt,
+    QThread,
+    QTimer,
+    QVariantAnimation,
+    Signal,
+)
 from PySide6.QtGui import (
     QAction,
     QActionGroup,
@@ -23,9 +35,11 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QApplication,
+    QDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QMenu,
     QPushButton,
     QScrollArea,
@@ -34,7 +48,14 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from config import DEFAULT_HOTKEYS, load_config, save_config
+from config import (
+    DEFAULT_HOTKEYS,
+    get_active_group,
+    load_config,
+    new_group_id,
+    save_config,
+    sync_active_stocks,
+)
 from market_api import (
     MarketTurnover,
     SSE_SECID,
@@ -180,6 +201,30 @@ def set_win32_topmost(hwnd: int, topmost: bool) -> None:
         pass
 
 
+def raise_win32_window(hwnd: int, topmost: bool) -> None:
+    """将窗口温和抬升至可见最前（不抢输入焦点），确保从侧边弹开时不会被其他窗口遮挡。"""
+    if sys.platform != "win32" or not hwnd:
+        return
+    try:
+        HWND_TOPMOST = -1
+        HWND_TOP = 0
+        SWP_NOMOVE = 0x0002
+        SWP_NOSIZE = 0x0001
+        SWP_NOACTIVATE = 0x0010
+        SWP_SHOWWINDOW = 0x0040
+        ctypes.windll.user32.SetWindowPos(
+            hwnd,
+            HWND_TOPMOST if topmost else HWND_TOP,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        )
+    except Exception:
+        pass
+
+
 class MainCardFrame(QFrame):
     """主卡片容器：纯粹黑白灰暗色外壳 + 极克制银灰描边"""
 
@@ -227,11 +272,152 @@ class MainCardFrame(QFrame):
         p.end()
 
 
+class EdgeStripFrame(QWidget):
+    """靠边自动隐藏后的极细暗条（4px）：隐蔽贴边，鼠标划过立即展开"""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._edge: str = "right"
+        self.setMouseTracking(True)
+        self.setAttribute(Qt.WA_TranslucentBackground)
+
+    def set_edge(self, edge: str) -> None:
+        self._edge = edge
+        self.update()
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        w, h = float(self.width()), float(self.height())
+        if w <= 0 or h <= 0:
+            p.end()
+            return
+        rect = QRectF(0.25, 0.25, max(1.0, w - 0.5), max(1.0, h - 0.5))
+        radius = min(2.0, min(w, h) / 2.0)
+        path = QPainterPath()
+        path.addRoundedRect(rect, radius, radius)
+
+        p.fillPath(path, QColor(14, 14, 18, 226))
+        p.setPen(QPen(QColor(255, 255, 255, 42), 0.75))
+        p.setBrush(Qt.NoBrush)
+        p.drawPath(path)
+
+        # 中央极克制银灰指示微条，方便余光定位又不招摇
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(235, 235, 240, 128))
+        if self._edge == "top":
+            pill_w = min(36.0, max(14.0, w * 0.22))
+            p.drawRoundedRect(QRectF((w - pill_w) / 2.0, max(0.8, h - 2.2), pill_w, 1.4), 0.7, 0.7)
+        else:
+            pill_h = min(36.0, max(14.0, h * 0.22))
+            px = 1.1 if self._edge == "left" else max(0.6, w - 2.3)
+            p.drawRoundedRect(QRectF(px, (h - pill_h) / 2.0, 1.3, pill_h), 0.65, 0.65)
+        p.end()
+
+
+class GroupNameDialog(QDialog):
+    """黑白灰极简分组命名弹窗"""
+
+    def __init__(self, title: str, initial: str = "", parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setWindowFlags(Qt.FramelessWindowHint | Qt.Dialog | Qt.WindowStaysOnTopHint)
+        self.setAttribute(Qt.WA_TranslucentBackground)
+        self.setFixedWidth(256)
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(6, 6, 6, 6)
+        card = QFrame(self)
+        card.setObjectName("GroupDlgCard")
+        card.setStyleSheet(
+            """
+            QFrame#GroupDlgCard {
+                background-color: rgba(16, 16, 18, 252);
+                border: 1px solid #2A2A2E;
+                border-radius: 10px;
+            }
+            """
+        )
+        outer.addWidget(card)
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(14, 12, 14, 12)
+        lay.setSpacing(10)
+
+        lbl = QLabel(title, card)
+        lbl.setFont(QFont("Microsoft YaHei UI", 9, QFont.DemiBold))
+        lbl.setStyleSheet("color: #F2F2F5; background: transparent;")
+        lay.addWidget(lbl)
+
+        self.edit = QLineEdit(initial, card)
+        self.edit.setMaxLength(8)
+        self.edit.setPlaceholderText("输入简短分组名（如：持仓 / 科技）")
+        self.edit.setFixedHeight(30)
+        self.edit.setStyleSheet(
+            """
+            QLineEdit {
+                background-color: #0A0A0B;
+                border: 1px solid #2A2A2E;
+                border-radius: 7px;
+                padding: 0 9px;
+                color: #F2F2F4;
+                font-family: 'Microsoft YaHei UI';
+                font-size: 12px;
+            }
+            QLineEdit:focus { border-color: #52525B; }
+            """
+        )
+        self.edit.returnPressed.connect(self.accept)
+        self.edit.selectAll()
+        lay.addWidget(self.edit)
+
+        row = QHBoxLayout()
+        row.setSpacing(6)
+        row.addStretch()
+        btn_cancel = QPushButton("取消", card)
+        btn_cancel.setFixedHeight(26)
+        btn_cancel.setCursor(Qt.PointingHandCursor)
+        btn_cancel.setStyleSheet(
+            """
+            QPushButton {
+                color: #A1A1A6; background: transparent;
+                border: 1px solid #2A2A2E; border-radius: 6px;
+                padding: 0 10px; font-family: 'Microsoft YaHei UI'; font-size: 11px;
+            }
+            QPushButton:hover { color: #FFFFFF; border-color: #52525B; }
+            """
+        )
+        btn_cancel.clicked.connect(self.reject)
+
+        btn_ok = QPushButton("确定", card)
+        btn_ok.setFixedHeight(26)
+        btn_ok.setCursor(Qt.PointingHandCursor)
+        btn_ok.setStyleSheet(
+            """
+            QPushButton {
+                color: #0E0E10; background-color: #F2F2F5;
+                border: none; border-radius: 6px;
+                padding: 0 12px; font-family: 'Microsoft YaHei UI';
+                font-size: 11px; font-weight: 600;
+            }
+            QPushButton:hover { background-color: #FFFFFF; }
+            """
+        )
+        btn_ok.clicked.connect(self.accept)
+        row.addWidget(btn_cancel)
+        row.addWidget(btn_ok)
+        lay.addLayout(row)
+        self.edit.setFocus()
+
+    def group_name(self) -> str:
+        return self.edit.text().strip()[:8]
+
+
 class FloatingTickerWindow(QWidget):
-    """桌面悬浮看盘主窗口（支持 8 方向自由缩放、UI 响应式自适应、上证成交额走势图）"""
+    """桌面悬浮看盘主窗口（支持 8 方向自由缩放、极简分组时段切换、靠边自动隐藏、VWAP 均价线）"""
 
     RESIZE_MARGIN = 6
     CORNER_MARGIN = 11
+    EDGE_SNAP_MARGIN = 14
+    EDGE_STRIP_THICKNESS = 5
     MIN_WIDTH = 165
     MAX_WIDTH = 680
     MIN_HEIGHT = 96
@@ -242,26 +428,46 @@ class FloatingTickerWindow(QWidget):
         self._initializing: bool = True
         self.cfg = load_config()
         self._rows: dict[str, StockRowWidget] = {}
+        self._group_buttons: dict[str, QPushButton] = {}
         self._quote_cache: dict[str, StockQuote] = {}
         self._turnover_cache: MarketTurnover | None = None
         self._worker: QuoteFetchWorker | None = None
         self._tray_menu: QMenu | None = None
         self._hovered: bool = False
+        self._modal_open: bool = False
         self._drag_pos: QPoint | None = None
         self._resizing_edges: set[str] = set()
         self._resize_start_global: QPoint = QPoint()
         self._resize_start_geom: QRect = QRect()
         self._manual_height: bool = isinstance(self.cfg.get("window_height"), int)
-        self._last_toolbar_state: tuple[bool, int, bool, bool] | None = None
+        self._last_toolbar_state: tuple[bool, int, bool, bool, str] | None = None
         self._last_sse_colors: tuple[str, str, str] = ("", "", "")
         self._last_full_refresh_ts: float = 0.0
         self._last_full_refresh_minute: str = ""
         self._last_refresh_ts: float = 0.0
+        self._last_calendar_date: str = datetime.now().strftime("%Y%m%d")
+        self._manual_group_override_key: tuple[str, str] | None = None
+
+        # 靠边自动隐藏状态
+        self._docked_edge: str | None = (
+            self.cfg.get("docked_edge")
+            if bool(self.cfg.get("edge_auto_hide", True))
+            else None
+        )
+        self._edge_collapsed: bool = False
+        self._edge_animating: bool = False
+        self._expand_grace_until: float = 0.0
+        self._expanded_geom: QRect = QRect()
+
+        # 启动前先按交易时段自动匹配分组（仅当目标分组非空时切换）
+        self._check_auto_group_switch(is_startup=True)
 
         self._setup_window_flags()
         self._build_ui()
+        self._rebuild_group_tabs()
         self._rebuild_rows(preserve_height=self._manual_height)
         self._apply_window_geometry()
+        self._expanded_geom = QRect(self.geometry())
         self._initializing = False
         self._apply_responsive_layout()
         self._apply_opacity()
@@ -279,6 +485,22 @@ class FloatingTickerWindow(QWidget):
         self._opacity_save_timer.setInterval(350)
         self._opacity_save_timer.timeout.connect(self._commit_opacity_change)
 
+        # 靠边自动隐藏：离开延时收起 + 收起后边缘鼠标接近检测 + 平滑几何动画
+        self._edge_hide_timer = QTimer(self)
+        self._edge_hide_timer.setSingleShot(True)
+        self._edge_hide_timer.setInterval(420)
+        self._edge_hide_timer.timeout.connect(self._try_collapse_to_edge)
+
+        self._edge_cursor_poll = QTimer(self)
+        self._edge_cursor_poll.setInterval(50)
+        self._edge_cursor_poll.timeout.connect(self._poll_cursor_for_edge_expand)
+
+        self._edge_anim = QVariantAnimation(self)
+        self._edge_anim.setDuration(105)
+        self._edge_anim.setEasingCurve(QEasingCurve.OutCubic)
+        self._edge_anim.valueChanged.connect(self._on_edge_anim_value)
+        self._edge_anim.finished.connect(self._on_edge_anim_finished)
+
         # 定时刷新行情
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._on_refresh_timer)
@@ -293,6 +515,10 @@ class FloatingTickerWindow(QWidget):
 
         QTimer.singleShot(20, lambda: self.refresh_quotes(force_full=True))
         QTimer.singleShot(180, self._enforce_topmost)
+        if bool(self.cfg.get("click_through", False)):
+            QTimer.singleShot(90, lambda: self._apply_click_through(True, notify=False))
+        elif self._docked_edge and bool(self.cfg.get("edge_auto_hide", True)):
+            QTimer.singleShot(1200, self._try_collapse_to_edge)
 
     def _setup_window_flags(self) -> None:
         self.setWindowTitle("看盘小助手")
@@ -314,20 +540,26 @@ class FloatingTickerWindow(QWidget):
         self.card.setStyleSheet("QFrame#MainCard { background: transparent; border: none; }")
         self._outer_layout.addWidget(self.card)
 
+        self.edge_strip = EdgeStripFrame(self)
+        self.edge_strip.hide()
+        self._outer_layout.addWidget(self.edge_strip)
+
         root = QVBoxLayout(self.card)
         root.setContentsMargins(6, 5, 6, 6)
         root.setSpacing(4)
 
-        # 超紧凑摸鱼顶部条
+        # 超紧凑摸鱼顶部条（左侧极简分组切换胶囊 + 右侧微型工具按钮）
         self.header_bar = QWidget(self.card)
         self.header_bar.setFixedHeight(17)
         header_layout = QHBoxLayout(self.header_bar)
-        header_layout.setContentsMargins(6, 0, 3, 0)
+        header_layout.setContentsMargins(3, 0, 3, 0)
         header_layout.setSpacing(1)
 
-        self.title_label = QLabel("···", self.header_bar)
-        self.title_label.setFont(QFont("Segoe UI", 8, QFont.Bold))
-        self.title_label.setStyleSheet("color: rgba(230, 237, 243, 0.35); background: transparent;")
+        self.group_bar = QWidget(self.header_bar)
+        self.group_bar.setStyleSheet("background: transparent;")
+        self._group_bar_layout = QHBoxLayout(self.group_bar)
+        self._group_bar_layout.setContentsMargins(0, 0, 0, 0)
+        self._group_bar_layout.setSpacing(2)
 
         self.btn_pin = QPushButton("", self.header_bar)
         self.btn_pin.setFixedSize(16, 16)
@@ -343,7 +575,7 @@ class FloatingTickerWindow(QWidget):
         self.btn_menu = self._make_icon_btn("⋯", "更多设置", self._show_main_menu_from_button)
         self.btn_hide = self._make_icon_btn("—", "隐藏到托盘（Alt+Q 老板键）", self.hide)
 
-        header_layout.addWidget(self.title_label)
+        header_layout.addWidget(self.group_bar)
         header_layout.addStretch()
         header_layout.addWidget(self.btn_pin)
         header_layout.addWidget(self.btn_add)
@@ -479,11 +711,88 @@ class FloatingTickerWindow(QWidget):
         btn.clicked.connect(slot)
         return btn
 
+    def _rebuild_group_tabs(self) -> None:
+        while self._group_bar_layout.count():
+            item = self._group_bar_layout.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
+        self._group_buttons.clear()
+
+        groups = self.cfg.get("groups", [])
+        narrow = self.width() < 230
+        sched_labels = {"cn": "白天自动切换", "us": "夜间自动切换", "none": "手动分组"}
+        for g in groups:
+            gid = g["id"]
+            gname = str(g.get("name") or "自选")
+            display = gname[:2] if (narrow and len(groups) >= 3 and len(gname) > 2) else gname[:4]
+            btn = QPushButton(display, self.group_bar)
+            btn.setCursor(Qt.PointingHandCursor)
+            btn.setFixedHeight(18 if self.width() >= 280 else 15)
+            btn.setContextMenuPolicy(Qt.CustomContextMenu)
+            sched_txt = sched_labels.get(g.get("schedule", "none"), "手动分组")
+            btn.setToolTip(f"分组「{gname}」（{len(g.get('stocks', []))} 只 · {sched_txt}）\n点击切换 / 顶栏滚轮切组 / 右键管理")
+            btn.clicked.connect(lambda checked=False, target_id=gid: self._switch_group(target_id, manual=True))
+            btn.customContextMenuRequested.connect(
+                lambda pos, target_id=gid, b=btn: self._show_group_context_menu(target_id, b.mapToGlobal(pos))
+            )
+            self._group_bar_layout.addWidget(btn)
+            self._group_buttons[gid] = btn
+
+        self._last_toolbar_state = None
+        self._update_group_tab_styles(muted=not self._hovered)
+
+    def _update_group_tab_styles(self, muted: bool = False) -> None:
+        active_id = str(self.cfg.get("active_group_id") or "")
+        font_px = 10 if self.width() >= 280 else 9
+        btn_h = 18 if self.width() >= 280 else 15
+        narrow = self.width() < 230
+        groups = self.cfg.get("groups", [])
+        name_map = {g["id"]: str(g.get("name") or "自选") for g in groups}
+
+        for gid, btn in self._group_buttons.items():
+            gname = name_map.get(gid, "")
+            display = gname[:2] if (narrow and len(groups) >= 3 and len(gname) > 2) else gname[:4]
+            if btn.text() != display:
+                btn.setText(display)
+            btn.setFixedHeight(btn_h)
+            is_active = gid == active_id
+            if is_active:
+                fg = "rgba(242, 242, 246, 0.42)" if muted else "#F5F5F7"
+                bg = "transparent" if muted else "rgba(255, 255, 255, 0.12)"
+                bd = "transparent" if muted else "rgba(255, 255, 255, 0.18)"
+                weight = "700"
+            else:
+                fg = "rgba(215, 215, 222, 0.15)" if muted else "rgba(215, 215, 222, 0.52)"
+                bg = "transparent"
+                bd = "transparent"
+                weight = "500"
+            btn.setStyleSheet(
+                f"QPushButton {{"
+                f" color: {fg};"
+                f" background: {bg};"
+                f" border: 1px solid {bd};"
+                f" border-radius: 6px;"
+                f" padding: 0 4px;"
+                f" font-family: 'Microsoft YaHei UI';"
+                f" font-size: {font_px}px;"
+                f" font-weight: {weight};"
+                f"}}"
+                f"QPushButton:hover {{"
+                f" color: #FFFFFF;"
+                f" background: rgba(255, 255, 255, 0.13);"
+                f" border: 1px solid rgba(255, 255, 255, 0.20);"
+                f"}}"
+            )
+
     def _set_toolbar_muted(self, muted: bool) -> None:
         btn_font_px = 10 if self.width() >= 280 else 9
         pinned = bool(self.cfg.get("always_on_top", True))
         minimal = bool(self.cfg.get("minimal_mode", True))
-        state = (muted, btn_font_px, pinned, minimal)
+        active_gid = str(self.cfg.get("active_group_id") or "")
+        state = (muted, btn_font_px, pinned, minimal, active_gid)
         if state == self._last_toolbar_state:
             return
         self._last_toolbar_state = state
@@ -491,7 +800,7 @@ class FloatingTickerWindow(QWidget):
         alpha = "0.24" if muted else "0.86"
         hover_bg = "rgba(255, 255, 255, 0.11)"
         hover_bd = "rgba(255, 255, 255, 0.18)"
-        self.title_label.setStyleSheet(f"color: rgba(238, 238, 242, {alpha}); background: transparent;")
+        self._update_group_tab_styles(muted=muted)
         btn_style = (
             f"QPushButton {{"
             f" color: rgba(238, 238, 242, {alpha});"
@@ -610,11 +919,15 @@ class FloatingTickerWindow(QWidget):
         stocks = self.cfg.get("stocks", [])
         minimal = bool(self.cfg.get("minimal_mode", True))
         red_up = bool(self.cfg.get("red_up", True))
-        full_day = bool(self.cfg.get("full_day_scale", True))
+        full_day = bool(self.cfg.get("stock_full_day_scale", False))
+        show_vwap = bool(self.cfg.get("show_vwap", True))
+        soft_amp = bool(self.cfg.get("fixed_amplitude_scale", False))
         stealth_dimmed = self._is_stealth_dimmed()
 
         if not stocks:
             self.scroll_area.hide()
+            cur_g = get_active_group(self.cfg)
+            self.empty_label.setText(f"「{cur_g.get('name', '自选')}」暂无标的，点 + 添加")
             self.empty_label.show()
         else:
             self.empty_label.hide()
@@ -630,12 +943,16 @@ class FloatingTickerWindow(QWidget):
                     red_up=red_up,
                     full_day_scale=full_day,
                     stealth_dimmed=stealth_dimmed,
+                    show_vwap=show_vwap,
+                    soft_amplitude_scale=soft_amp,
+                    groups_provider=self._other_groups_for_menu,
                     parent=self.list_container,
                 )
                 row.move_up_requested.connect(self._move_stock_up)
                 row.move_down_requested.connect(self._move_stock_down)
                 row.pin_top_requested.connect(self._pin_stock_top)
                 row.remove_requested.connect(self._remove_stock)
+                row.move_to_group_requested.connect(self._move_stock_to_group)
                 row.drag_moved.connect(self._on_row_drag_moved)
                 row.drag_finished.connect(self._on_row_drag_finished)
                 if secid in self._quote_cache:
@@ -661,10 +978,16 @@ class FloatingTickerWindow(QWidget):
         w = int(self.cfg.get("window_width", 200))
         w = max(self.MIN_WIDTH, min(self.MAX_WIDTH, w))
         target_h = max(self.MIN_HEIGHT, min(self.MAX_HEIGHT, target_h))
+        if self._edge_collapsed or self._edge_animating:
+            if self._expanded_geom.isValid():
+                self._expanded_geom.setHeight(target_h)
+            return
         self.resize(w, target_h)
 
     def _apply_responsive_layout(self) -> None:
         """窗口缩放时，实时自适应顶栏、每只股票行高/字号/走势图与底部上证成交额走势栏"""
+        if self._edge_collapsed or self._edge_animating:
+            return
         win_w = max(self.MIN_WIDTH, self.width())
         win_h = max(self.MIN_HEIGHT, self.height())
 
@@ -809,7 +1132,9 @@ class FloatingTickerWindow(QWidget):
         self.cfg["opacity"] = round(op, 2)
         self.setWindowOpacity(self.cfg["opacity"])
 
-    def _apply_click_through(self, enabled: bool) -> None:
+    def _apply_click_through(self, enabled: bool, notify: bool = True) -> None:
+        if enabled and self._edge_collapsed:
+            self._expand_from_edge(animate=False)
         self.cfg["click_through"] = enabled
         save_config(self.cfg)
         self.setAttribute(Qt.WA_TransparentForMouseEvents, enabled)
@@ -825,7 +1150,7 @@ class FloatingTickerWindow(QWidget):
             else:
                 style &= ~WS_EX_TRANSPARENT
             user32.SetWindowLongW(hwnd, GWL_EXSTYLE, style)
-        if enabled and hasattr(self, "tray_icon"):
+        if enabled and notify and hasattr(self, "tray_icon"):
             pt_hk = self._get_hotkey("toggle_click_through")
             hk_hint = f"按 {pt_hk} 或" if pt_hk else ""
             self.tray_icon.showMessage(
@@ -887,6 +1212,8 @@ class FloatingTickerWindow(QWidget):
     def _activate_from_external(self) -> None:
         if not self.isVisible():
             self.show()
+        if self._edge_collapsed:
+            self._expand_from_edge(animate=False)
         self.raise_()
         self._enforce_topmost()
         if time.monotonic() - self._last_refresh_ts >= 3.0:
@@ -915,42 +1242,48 @@ class FloatingTickerWindow(QWidget):
     def open_hotkey_dialog(self) -> None:
         from widgets.hotkey_dialog import HotkeySettingsDialog
 
-        # 打开录制窗口前先暂停全局热键，避免录制已绑定按键时误触老板键/穿透
-        if hasattr(self, "_hotkey_filter"):
-            self._hotkey_filter.unregister_all()
-
-        saved_before = dict(self.cfg.get("hotkeys", DEFAULT_HOTKEYS))
-
-        def _try_apply(new_map: dict[str, str]) -> list[str]:
-            failed = self._register_hotkeys(new_map)
-            if failed:
+        if self._edge_collapsed:
+            self._expand_from_edge(animate=False)
+        self._modal_open = True
+        try:
+            # 打开录制窗口前先暂停全局热键，避免录制已绑定按键时误触老板键/穿透
+            if hasattr(self, "_hotkey_filter"):
                 self._hotkey_filter.unregister_all()
-                return failed
-            self.cfg["hotkeys"] = dict(new_map)
-            save_config(self.cfg)
-            self._update_hotkey_tooltips()
-            self._sync_tray_menu()
-            return []
 
-        dlg = HotkeySettingsDialog(
-            current_hotkeys=saved_before,
-            apply_callback=_try_apply,
-            parent=self,
-        )
-        screen = QApplication.screenAt(self.frameGeometry().center()) or QApplication.primaryScreen()
-        if screen:
-            avail = screen.availableGeometry()
-            if self.x() - dlg.width() - 10 >= avail.left():
-                dlg.move(self.x() - dlg.width() - 10, max(avail.top(), min(self.y(), avail.bottom() - dlg.height())))
-            else:
-                dlg.move(
-                    min(self.x() + self.width() + 10, avail.right() - dlg.width()),
-                    max(avail.top(), min(self.y(), avail.bottom() - dlg.height())),
-                )
+            saved_before = dict(self.cfg.get("hotkeys", DEFAULT_HOTKEYS))
 
-        if dlg.exec() != HotkeySettingsDialog.Accepted:
-            # 用户取消，恢复原先的热键绑定
-            self._register_hotkeys(saved_before)
+            def _try_apply(new_map: dict[str, str]) -> list[str]:
+                failed = self._register_hotkeys(new_map)
+                if failed:
+                    self._hotkey_filter.unregister_all()
+                    return failed
+                self.cfg["hotkeys"] = dict(new_map)
+                save_config(self.cfg)
+                self._update_hotkey_tooltips()
+                self._sync_tray_menu()
+                return []
+
+            dlg = HotkeySettingsDialog(
+                current_hotkeys=saved_before,
+                apply_callback=_try_apply,
+                parent=self,
+            )
+            screen = QApplication.screenAt(self.frameGeometry().center()) or QApplication.primaryScreen()
+            if screen:
+                avail = screen.availableGeometry()
+                if self.x() - dlg.width() - 10 >= avail.left():
+                    dlg.move(self.x() - dlg.width() - 10, max(avail.top(), min(self.y(), avail.bottom() - dlg.height())))
+                else:
+                    dlg.move(
+                        min(self.x() + self.width() + 10, avail.right() - dlg.width()),
+                        max(avail.top(), min(self.y(), avail.bottom() - dlg.height())),
+                    )
+
+            if dlg.exec() != HotkeySettingsDialog.Accepted:
+                # 用户取消，恢复原先的热键绑定
+                self._register_hotkeys(saved_before)
+        finally:
+            self._modal_open = False
 
     def _on_tray_activated(self, reason) -> None:
         if reason in (QSystemTrayIcon.Trigger, QSystemTrayIcon.DoubleClick):
@@ -958,9 +1291,13 @@ class FloatingTickerWindow(QWidget):
 
     def toggle_visibility(self) -> None:
         if self.isVisible():
+            if self._edge_collapsed:
+                self._expand_from_edge(animate=False)
             self.hide()
         else:
             self.show()
+            if self._edge_collapsed:
+                self._expand_from_edge(animate=False)
             self.raise_()
             self._enforce_topmost()
 
@@ -1009,6 +1346,66 @@ class FloatingTickerWindow(QWidget):
         act_add.triggered.connect(self.open_search_dialog)
         menu.addAction(act_add)
 
+        # 极简分组管理子菜单
+        grp_menu = QMenu("分组管理", menu)
+        grp_menu.setStyleSheet(menu.styleSheet())
+        grp_action_group = QActionGroup(grp_menu)
+        active_gid = str(self.cfg.get("active_group_id") or "")
+        sched_tag = {"cn": "白天", "us": "夜间", "none": ""}
+        for g in self.cfg.get("groups", []):
+            gid = g["id"]
+            gname = str(g.get("name") or "自选")
+            st = sched_tag.get(g.get("schedule", "none"), "")
+            suffix = f" ({len(g.get('stocks', []))} · {st})" if st else f" ({len(g.get('stocks', []))})"
+            act_g = QAction(f"{gname}{suffix}", grp_menu)
+            act_g.setCheckable(True)
+            act_g.setChecked(gid == active_gid)
+            act_g.triggered.connect(lambda checked=False, target_id=gid: self._switch_group(target_id, manual=True))
+            grp_action_group.addAction(act_g)
+            grp_menu.addAction(act_g)
+
+        grp_menu.addSeparator()
+        act_auto_grp = QAction("按交易时段自动切换分组（日A夜美）", grp_menu)
+        act_auto_grp.setCheckable(True)
+        act_auto_grp.setChecked(bool(self.cfg.get("auto_switch_group", True)))
+        act_auto_grp.triggered.connect(self.toggle_auto_switch_group)
+        grp_menu.addAction(act_auto_grp)
+
+        act_new_grp = QAction("新建分组…", grp_menu)
+        act_new_grp.triggered.connect(self._create_new_group)
+        grp_menu.addAction(act_new_grp)
+
+        cur_g = get_active_group(self.cfg)
+        act_ren_grp = QAction(f"重命名当前分组「{cur_g.get('name', '')}」…", grp_menu)
+        act_ren_grp.triggered.connect(lambda: self._rename_group(cur_g["id"]))
+        grp_menu.addAction(act_ren_grp)
+
+        sched_menu = QMenu("当前分组时段绑定", grp_menu)
+        sched_menu.setStyleSheet(menu.styleSheet())
+        sched_group = QActionGroup(sched_menu)
+        cur_sched = cur_g.get("schedule", "none")
+        for s_key, s_label in (
+            ("cn", "白天 A/港股（08:45–16:30）"),
+            ("us", "夜间 美股（20:00–06:00）"),
+            ("none", "手动（不参与自动切换）"),
+        ):
+            act_s = QAction(s_label, sched_menu)
+            act_s.setCheckable(True)
+            act_s.setChecked(cur_sched == s_key)
+            act_s.triggered.connect(
+                lambda checked=False, gid=cur_g["id"], sk=s_key: self._set_group_schedule(gid, sk)
+            )
+            sched_group.addAction(act_s)
+            sched_menu.addAction(act_s)
+        grp_menu.addMenu(sched_menu)
+
+        if len(self.cfg.get("groups", [])) > 1:
+            act_del_grp = QAction(f"删除当前分组「{cur_g.get('name', '')}」", grp_menu)
+            act_del_grp.triggered.connect(lambda: self._delete_group(cur_g["id"]))
+            grp_menu.addAction(act_del_grp)
+
+        menu.addMenu(grp_menu)
+
         act_refresh = QAction("立即刷新行情", menu)
         act_refresh.triggered.connect(lambda: self.refresh_quotes(force_full=True))
         menu.addAction(act_refresh)
@@ -1021,15 +1418,27 @@ class FloatingTickerWindow(QWidget):
         act_minimal.triggered.connect(self.toggle_minimal_mode)
         menu.addAction(act_minimal)
 
+        act_vwap = QAction("显示分时均价线 (VWAP)", menu)
+        act_vwap.setCheckable(True)
+        act_vwap.setChecked(bool(self.cfg.get("show_vwap", True)))
+        act_vwap.triggered.connect(self.toggle_show_vwap)
+        menu.addAction(act_vwap)
+
+        act_soft_amp = QAction("固定振幅软刻度（按比例压平小波动）", menu)
+        act_soft_amp.setCheckable(True)
+        act_soft_amp.setChecked(bool(self.cfg.get("fixed_amplitude_scale", False)))
+        act_soft_amp.triggered.connect(self.toggle_soft_amplitude_scale)
+        menu.addAction(act_soft_amp)
+
         act_stealth = QAction("摸鱼伪装灰调（鼠标移入显色）", menu)
         act_stealth.setCheckable(True)
         act_stealth.setChecked(bool(self.cfg.get("stealth_color", False)))
         act_stealth.triggered.connect(self.toggle_stealth_color)
         menu.addAction(act_stealth)
 
-        act_full_day = QAction("按全天交易进度比例绘制走势", menu)
+        act_full_day = QAction("个股走势按全天进度留白绘制", menu)
         act_full_day.setCheckable(True)
-        act_full_day.setChecked(bool(self.cfg.get("full_day_scale", True)))
+        act_full_day.setChecked(bool(self.cfg.get("stock_full_day_scale", False)))
         act_full_day.triggered.connect(self.toggle_full_day_scale)
         menu.addAction(act_full_day)
 
@@ -1044,6 +1453,12 @@ class FloatingTickerWindow(QWidget):
         act_sse_vol.setChecked(bool(self.cfg.get("show_sse_volume", True)))
         act_sse_vol.triggered.connect(self.toggle_sse_volume)
         menu.addAction(act_sse_vol)
+
+        act_edge_hide = QAction("靠边自动隐藏（贴边缩成极细暗条）", menu)
+        act_edge_hide.setCheckable(True)
+        act_edge_hide.setChecked(bool(self.cfg.get("edge_auto_hide", True)))
+        act_edge_hide.triggered.connect(self.toggle_edge_auto_hide)
+        menu.addAction(act_edge_hide)
 
         act_reset_size = QAction("恢复迷你默认尺寸", menu)
         act_reset_size.triggered.connect(self.reset_compact_size)
@@ -1125,14 +1540,22 @@ class FloatingTickerWindow(QWidget):
                 old_menu.deleteLater()
 
     def reset_compact_size(self) -> None:
+        if self._edge_collapsed:
+            self._expand_from_edge(animate=False)
         self._manual_height = False
         self.cfg["window_width"] = 200 if bool(self.cfg.get("minimal_mode", True)) else 252
         self.cfg["window_height"] = None
-        save_config(self.cfg)
         self._auto_fit_height()
+        if self._docked_edge:
+            self._snap_to_edge(self._docked_edge)
+        self._expanded_geom = QRect(self.geometry())
+        self._save_window_geom_to_cfg()
+        save_config(self.cfg)
         self._apply_responsive_layout()
 
     def toggle_minimal_mode(self) -> None:
+        if self._edge_collapsed:
+            self._expand_from_edge(animate=False)
         new_val = not bool(self.cfg.get("minimal_mode", True))
         self.cfg["minimal_mode"] = new_val
         cur_w = self.width()
@@ -1142,9 +1565,12 @@ class FloatingTickerWindow(QWidget):
             new_w = min(self.MAX_WIDTH, cur_w + 52)
         else:
             new_w = cur_w
-        self.cfg["window_width"] = new_w
-        save_config(self.cfg)
         self.resize(new_w, self.height())
+        if self._docked_edge:
+            self._snap_to_edge(self._docked_edge)
+        self._expanded_geom = QRect(self.geometry())
+        self._save_window_geom_to_cfg()
+        save_config(self.cfg)
         self._apply_row_styles()
         self._apply_responsive_layout()
         self._sync_tray_menu()
@@ -1158,11 +1584,9 @@ class FloatingTickerWindow(QWidget):
         self._sync_tray_menu()
 
     def toggle_full_day_scale(self) -> None:
-        self.cfg["full_day_scale"] = not bool(self.cfg.get("full_day_scale", True))
+        self.cfg["stock_full_day_scale"] = not bool(self.cfg.get("stock_full_day_scale", False))
         save_config(self.cfg)
         self._apply_row_styles()
-        if self._turnover_cache is not None:
-            self._update_sse_bar(self._turnover_cache)
         self._sync_tray_menu()
 
     def toggle_red_up(self) -> None:
@@ -1172,6 +1596,441 @@ class FloatingTickerWindow(QWidget):
         if self._turnover_cache is not None:
             self._update_sse_bar(self._turnover_cache)
         self._sync_tray_menu()
+
+    def toggle_show_vwap(self) -> None:
+        self.cfg["show_vwap"] = not bool(self.cfg.get("show_vwap", True))
+        save_config(self.cfg)
+        self._apply_row_styles()
+        self._sync_tray_menu()
+
+    def toggle_soft_amplitude_scale(self) -> None:
+        self.cfg["fixed_amplitude_scale"] = not bool(self.cfg.get("fixed_amplitude_scale", False))
+        save_config(self.cfg)
+        self._apply_row_styles()
+        self._sync_tray_menu()
+
+    def toggle_edge_auto_hide(self) -> None:
+        new_val = not bool(self.cfg.get("edge_auto_hide", True))
+        self.cfg["edge_auto_hide"] = new_val
+        if not new_val:
+            self._edge_hide_timer.stop()
+            if self._edge_collapsed:
+                self._expand_from_edge(animate=False)
+            self._docked_edge = None
+            self.cfg["docked_edge"] = None
+        else:
+            edge = self._detect_dockable_edge(self.frameGeometry())
+            self._docked_edge = edge
+            self.cfg["docked_edge"] = edge
+            if edge:
+                self._snap_to_edge(edge)
+        save_config(self.cfg)
+        self._sync_tray_menu()
+
+    def toggle_auto_switch_group(self) -> None:
+        new_val = not bool(self.cfg.get("auto_switch_group", True))
+        self.cfg["auto_switch_group"] = new_val
+        self._manual_group_override_key = None
+        save_config(self.cfg)
+        if new_val:
+            if self._check_auto_group_switch(is_startup=False):
+                self._rebuild_group_tabs()
+                self._rebuild_rows(preserve_height=self._manual_height)
+                self._restart_timer()
+                self.refresh_quotes(force_full=False)
+        self._sync_tray_menu()
+
+    # ---- 极简分组管理 & 按交易时段自动切换 ----
+
+    def _other_groups_for_menu(self) -> list[tuple[str, str]]:
+        active_gid = str(self.cfg.get("active_group_id") or "")
+        return [
+            (g["id"], str(g.get("name") or "自选"))
+            for g in self.cfg.get("groups", [])
+            if g["id"] != active_gid
+        ]
+
+    @staticmethod
+    def _current_schedule_slot() -> str | None:
+        now = datetime.now()
+        wd = now.weekday()  # 0=Mon .. 5=Sat, 6=Sun
+        hm = now.hour * 60 + now.minute
+        # 白天 A/港股时段：周一至周五 08:45 - 16:30
+        if wd <= 4 and 525 <= hm <= 990:
+            return "cn"
+        # 夜间美股时段：周一至周五 20:00 后，或周二至周六 06:00 前
+        if (wd <= 4 and hm >= 1200) or (1 <= wd <= 5 and hm <= 360):
+            return "us"
+        return None
+
+    def _check_auto_group_switch(self, is_startup: bool = False) -> bool:
+        """若开启时段自动切换且目标分组非空，则在白天自动切 A股组、夜间自动切美股组（尊重手动临时覆盖）。"""
+        if not bool(self.cfg.get("auto_switch_group", True)):
+            return False
+        slot = self._current_schedule_slot()
+        if slot is None:
+            return False
+        today_key = (datetime.now().strftime("%Y%m%d"), slot)
+        if not is_startup and self._manual_group_override_key == today_key:
+            return False
+
+        cur_g = get_active_group(self.cfg)
+        if cur_g.get("schedule") == slot:
+            return False
+
+        for g in self.cfg.get("groups", []):
+            if g.get("schedule") == slot and len(g.get("stocks", [])) > 0:
+                self.cfg["active_group_id"] = g["id"]
+                sync_active_stocks(self.cfg)
+                if not is_startup:
+                    save_config(self.cfg)
+                return True
+        return False
+
+    def _switch_group(self, group_id: str, manual: bool = False) -> None:
+        if group_id == self.cfg.get("active_group_id"):
+            return
+        if not any(g["id"] == group_id for g in self.cfg.get("groups", [])):
+            return
+        if manual:
+            slot = self._current_schedule_slot()
+            if slot is not None:
+                self._manual_group_override_key = (datetime.now().strftime("%Y%m%d"), slot)
+        self.cfg["active_group_id"] = group_id
+        sync_active_stocks(self.cfg)
+        save_config(self.cfg)
+        self._rebuild_group_tabs()
+        self._rebuild_rows(preserve_height=self._manual_height)
+        self._restart_timer()
+        self._sync_tray_menu()
+        missing = any(s["secid"] not in self._quote_cache for s in self.cfg.get("stocks", []))
+        self.refresh_quotes(force_full=missing)
+
+    def _cycle_group(self, step: int) -> None:
+        groups = self.cfg.get("groups", [])
+        if len(groups) < 2:
+            return
+        active_id = self.cfg.get("active_group_id")
+        idx = next((i for i, g in enumerate(groups) if g["id"] == active_id), 0)
+        next_id = groups[(idx + step) % len(groups)]["id"]
+        self._switch_group(next_id, manual=True)
+
+    def _show_group_context_menu(self, group_id: str, global_pos: QPoint) -> None:
+        target = next((g for g in self.cfg.get("groups", []) if g["id"] == group_id), None)
+        if target is None:
+            return
+        menu = QMenu(self)
+        menu.setStyleSheet(
+            """
+            QMenu {
+                background-color: #121214; color: #F2F2F5;
+                border: 1px solid #2A2A2E; border-radius: 9px; padding: 4px;
+                font-family: 'Microsoft YaHei UI'; font-size: 12px;
+            }
+            QMenu::item { padding: 5px 16px; border-radius: 5px; }
+            QMenu::item:selected { background-color: rgba(255, 255, 255, 0.12); }
+            QMenu::separator { height: 1px; background: rgba(255, 255, 255, 0.08); margin: 4px 8px; }
+            """
+        )
+        act_ren = QAction(f"重命名「{target.get('name', '')}」…", menu)
+        act_ren.triggered.connect(lambda: self._rename_group(group_id))
+        menu.addAction(act_ren)
+
+        sched_menu = QMenu("定时段自动切换", menu)
+        sched_menu.setStyleSheet(menu.styleSheet())
+        sched_group = QActionGroup(sched_menu)
+        cur_sched = target.get("schedule", "none")
+        for s_key, s_label in (
+            ("cn", "白天 A/港股（08:45–16:30）"),
+            ("us", "夜间 美股（20:00–06:00）"),
+            ("none", "不参与自动切换"),
+        ):
+            act_s = QAction(s_label, sched_menu)
+            act_s.setCheckable(True)
+            act_s.setChecked(cur_sched == s_key)
+            act_s.triggered.connect(lambda checked=False, sk=s_key: self._set_group_schedule(group_id, sk))
+            sched_group.addAction(act_s)
+            sched_menu.addAction(act_s)
+        menu.addMenu(sched_menu)
+
+        menu.addSeparator()
+        act_new = QAction("新建分组…", menu)
+        act_new.triggered.connect(self._create_new_group)
+        menu.addAction(act_new)
+
+        if len(self.cfg.get("groups", [])) > 1:
+            act_del = QAction(f"删除分组「{target.get('name', '')}」", menu)
+            act_del.triggered.connect(lambda: self._delete_group(group_id))
+            menu.addAction(act_del)
+
+        menu.exec(global_pos)
+        menu.deleteLater()
+
+    def _create_new_group(self) -> None:
+        self._modal_open = True
+        try:
+            dlg = GroupNameDialog("新建分组", "", parent=self)
+            dlg.move(self.frameGeometry().center() - QPoint(dlg.width() // 2, 60))
+            if dlg.exec() == QDialog.Accepted:
+                name = dlg.group_name()
+                if not name:
+                    return
+                gid = new_group_id()
+                self.cfg["groups"].append({"id": gid, "name": name, "schedule": "none", "stocks": []})
+                self._switch_group(gid, manual=True)
+        finally:
+            self._modal_open = False
+
+    def _rename_group(self, group_id: str) -> None:
+        target = next((g for g in self.cfg.get("groups", []) if g["id"] == group_id), None)
+        if target is None:
+            return
+        self._modal_open = True
+        try:
+            dlg = GroupNameDialog("重命名分组", str(target.get("name") or ""), parent=self)
+            dlg.move(self.frameGeometry().center() - QPoint(dlg.width() // 2, 60))
+            if dlg.exec() == QDialog.Accepted:
+                name = dlg.group_name()
+                if not name:
+                    return
+                target["name"] = name
+                save_config(self.cfg)
+                self._rebuild_group_tabs()
+                self._sync_tray_menu()
+        finally:
+            self._modal_open = False
+
+    def _set_group_schedule(self, group_id: str, schedule: str) -> None:
+        for g in self.cfg.get("groups", []):
+            if g["id"] == group_id:
+                g["schedule"] = schedule
+        save_config(self.cfg)
+        self._rebuild_group_tabs()
+        self._sync_tray_menu()
+
+    def _delete_group(self, group_id: str) -> None:
+        groups = self.cfg.get("groups", [])
+        if len(groups) <= 1:
+            return
+        groups = [g for g in groups if g["id"] != group_id]
+        self.cfg["groups"] = groups
+        if self.cfg.get("active_group_id") == group_id:
+            self.cfg["active_group_id"] = groups[0]["id"]
+        sync_active_stocks(self.cfg)
+        save_config(self.cfg)
+        self._rebuild_group_tabs()
+        self._rebuild_rows(preserve_height=self._manual_height)
+        self._restart_timer()
+        self._sync_tray_menu()
+        self.refresh_quotes(force_full=False)
+
+    def _move_stock_to_group(self, secid: str, target_gid: str) -> None:
+        cur_stocks = self.cfg.get("stocks", [])
+        target_g = next((g for g in self.cfg.get("groups", []) if g["id"] == target_gid), None)
+        if target_g is None:
+            return
+        moving = next((s for s in cur_stocks if s["secid"] == secid), None)
+        if moving is None:
+            return
+        if not any(s["secid"] == secid for s in target_g["stocks"]):
+            target_g["stocks"].append(moving)
+        self._remove_stock(secid, purge_cache=False)
+        self._rebuild_group_tabs()
+        self._sync_tray_menu()
+
+    # ---- 靠边自动隐藏（类似 QQ 贴边缩成 4px 极细暗条） ----
+
+    def _detect_dockable_edge(self, rect: QRect) -> str | None:
+        """检测窗口是否贴近当前屏幕的外侧左/右/上边缘（多屏共享内边不强行吸附）。"""
+        screen = QApplication.screenAt(rect.center()) or QApplication.primaryScreen()
+        if screen is None:
+            return None
+        geo = screen.geometry()
+        other_screens = [s for s in QApplication.screens() if s is not screen]
+        cy = rect.center().y()
+        cx = rect.center().x()
+
+        if rect.left() - geo.left() <= self.EDGE_SNAP_MARGIN:
+            if not any(s.geometry().contains(geo.left() - 10, cy) for s in other_screens):
+                return "left"
+        if geo.right() - rect.right() <= self.EDGE_SNAP_MARGIN:
+            if not any(s.geometry().contains(geo.right() + 10, cy) for s in other_screens):
+                return "right"
+        if rect.top() - geo.top() <= self.EDGE_SNAP_MARGIN:
+            if not any(s.geometry().contains(cx, geo.top() - 10) for s in other_screens):
+                return "top"
+        return None
+
+    def _snap_to_edge(self, edge: str) -> None:
+        screen = QApplication.screenAt(self.frameGeometry().center()) or QApplication.primaryScreen()
+        if screen is None:
+            return
+        geo = screen.geometry()
+        avail = screen.availableGeometry()
+        w, h = self.width(), self.height()
+        x, y = self.x(), self.y()
+        if edge == "left":
+            x = geo.left()
+            y = max(avail.top(), min(y, avail.bottom() - h))
+        elif edge == "right":
+            x = geo.right() - w + 1
+            y = max(avail.top(), min(y, avail.bottom() - h))
+        elif edge == "top":
+            y = geo.top()
+            x = max(avail.left(), min(x, avail.right() - w))
+        self.move(x, y)
+        self._expanded_geom = QRect(x, y, w, h)
+
+    def _collapsed_rect_for(self, edge: str, expanded: QRect) -> QRect:
+        t = self.EDGE_STRIP_THICKNESS
+        screen = QApplication.screenAt(expanded.center()) or QApplication.primaryScreen()
+        geo = screen.geometry() if screen is not None else expanded
+        if edge == "left":
+            return QRect(geo.left(), expanded.y(), t, expanded.height())
+        if edge == "right":
+            return QRect(geo.right() - t + 1, expanded.y(), t, expanded.height())
+        return QRect(expanded.x(), geo.top(), expanded.width(), t)
+
+    def _can_edge_collapse(self) -> bool:
+        if self._initializing or self._edge_collapsed or self._edge_animating:
+            return False
+        if time.monotonic() < self._expand_grace_until:
+            return False
+        if not self.isVisible() or not bool(self.cfg.get("edge_auto_hide", True)):
+            return False
+        if not self._docked_edge:
+            return False
+        if bool(self.cfg.get("click_through", False)):
+            return False
+        if self._drag_pos is not None or self._resizing_edges or self._modal_open:
+            return False
+        if QApplication.activePopupWidget() is not None:
+            return False
+        if self.frameGeometry().adjusted(-6, -6, 6, 6).contains(QCursor.pos()):
+            return False
+        return True
+
+    def _try_collapse_to_edge(self) -> None:
+        now = time.monotonic()
+        if now < self._expand_grace_until and not self._edge_collapsed and self._docked_edge:
+            remain_ms = int((self._expand_grace_until - now) * 1000) + 120
+            self._edge_hide_timer.start(max(120, remain_ms))
+            return
+        if not self._can_edge_collapse():
+            return
+        assert self._docked_edge is not None
+        self._edge_anim.stop()
+        self._snap_to_edge(self._docked_edge)
+        start_rect = QRect(self.geometry())
+        self._expanded_geom = QRect(start_rect)
+        end_rect = self._collapsed_rect_for(self._docked_edge, start_rect)
+
+        self._edge_collapsed = True
+        self._edge_animating = True
+        self.card.hide()
+        self._outer_layout.setContentsMargins(0, 0, 0, 0)
+        self.edge_strip.set_edge(self._docked_edge)
+        self.edge_strip.show()
+        self.setMinimumSize(self.EDGE_STRIP_THICKNESS, self.EDGE_STRIP_THICKNESS)
+        # 立即开启高频边缘光标检测（不等动画结束），避免任何动画中断导致无法唤醒
+        self._edge_cursor_poll.start()
+
+        self._edge_anim.setStartValue(start_rect)
+        self._edge_anim.setEndValue(end_rect)
+        self._edge_anim.start()
+
+    def _expand_from_edge(self, animate: bool = True) -> None:
+        self._edge_hide_timer.stop()
+        self._edge_cursor_poll.stop()
+        self._edge_anim.stop()
+        if not self._edge_collapsed and not self._edge_animating:
+            return
+        target = QRect(self._expanded_geom)
+        if target.width() < self.MIN_WIDTH or target.height() < self.MIN_HEIGHT:
+            target = QRect(
+                self.x(),
+                self.y(),
+                max(self.MIN_WIDTH, int(self.cfg.get("window_width", 200))),
+                max(self.MIN_HEIGHT, int(self.cfg.get("window_height") or 220)),
+            )
+            # 确保展开目标严格位于屏幕可见区域内
+            screen = QApplication.screenAt(QCursor.pos()) or QApplication.primaryScreen()
+            if screen is not None:
+                avail = screen.availableGeometry()
+                if self._docked_edge == "right":
+                    target.moveLeft(screen.geometry().right() - target.width() + 1)
+                elif self._docked_edge == "left":
+                    target.moveLeft(screen.geometry().left())
+                elif self._docked_edge == "top":
+                    target.moveTop(screen.geometry().top())
+                target.moveTop(max(avail.top(), min(target.top(), avail.bottom() - target.height())))
+
+        self._edge_collapsed = False
+        self._expand_grace_until = time.monotonic() + 0.65
+
+        # 动画期间保持 card 隐藏、edge_strip 过渡伸展，彻底避免 Qt 子布局最小宽度把窗口挤出屏幕
+        if animate:
+            self._edge_animating = True
+            self.card.hide()
+            self.edge_strip.show()
+            self._edge_anim.setStartValue(QRect(self.geometry()))
+            self._edge_anim.setEndValue(target)
+            self._edge_anim.start()
+        else:
+            self._finish_expand_show_card(target)
+
+    def _finish_expand_show_card(self, target: QRect) -> None:
+        self._edge_animating = False
+        self._edge_collapsed = False
+        self.edge_strip.hide()
+        self._outer_layout.setContentsMargins(2, 2, 2, 2)
+        self.setMinimumSize(self.MIN_WIDTH, self.MIN_HEIGHT)
+        self.setGeometry(target)
+        self.card.show()
+        self._expanded_geom = QRect(self.geometry())
+        self._apply_responsive_layout()
+        self.raise_()
+        raise_win32_window(int(self.winId()), bool(self.cfg.get("always_on_top", True)))
+
+    def _on_edge_anim_value(self, value) -> None:
+        if isinstance(value, QRect):
+            self.setGeometry(value)
+
+    def _on_edge_anim_finished(self) -> None:
+        self._edge_animating = False
+        if self._edge_collapsed:
+            if not self._edge_cursor_poll.isActive():
+                self._edge_cursor_poll.start()
+            # 若收起动画期间鼠标已迅速移回边缘，立即重新展开
+            if self._is_cursor_in_edge_hotzone():
+                self._expand_from_edge(animate=True)
+        else:
+            target = QRect(self._expanded_geom) if self._expanded_geom.width() >= self.MIN_WIDTH else QRect(self.geometry())
+            self._finish_expand_show_card(target)
+
+    def _is_cursor_in_edge_hotzone(self) -> bool:
+        """判断鼠标是否触及侧边暗条热区（10px 宽容度，兼容 125%/150% HiDPI 与快速滑边）。"""
+        cur = QCursor.pos()
+        fg = self.frameGeometry()
+        if self._docked_edge == "top":
+            return fg.adjusted(-6, -10, 6, 10).contains(cur)
+        return fg.adjusted(-10, -6, 10, 6).contains(cur)
+
+    def _poll_cursor_for_edge_expand(self) -> None:
+        if not self._edge_collapsed or not self.isVisible():
+            self._edge_cursor_poll.stop()
+            return
+        if self._is_cursor_in_edge_hotzone():
+            self._expand_from_edge(animate=True)
+
+    def _save_window_geom_to_cfg(self) -> None:
+        g = self._expanded_geom if (self._edge_collapsed and self._expanded_geom.width() >= self.MIN_WIDTH) else self.geometry()
+        self.cfg["window_x"] = g.x()
+        self.cfg["window_y"] = g.y()
+        self.cfg["window_width"] = max(self.MIN_WIDTH, min(self.MAX_WIDTH, g.width()))
+        if self._manual_height:
+            self.cfg["window_height"] = max(self.MIN_HEIGHT, min(self.MAX_HEIGHT, g.height()))
+        self.cfg["docked_edge"] = self._docked_edge
 
     def toggle_sse_volume(self) -> None:
         new_val = not bool(self.cfg.get("show_sse_volume", True))
@@ -1245,7 +2104,9 @@ class FloatingTickerWindow(QWidget):
     def _apply_row_styles(self) -> None:
         minimal = bool(self.cfg.get("minimal_mode", True))
         red_up = bool(self.cfg.get("red_up", True))
-        full_day = bool(self.cfg.get("full_day_scale", True))
+        full_day = bool(self.cfg.get("stock_full_day_scale", False))
+        show_vwap = bool(self.cfg.get("show_vwap", True))
+        soft_amp = bool(self.cfg.get("fixed_amplitude_scale", False))
         stealth_dimmed = self._is_stealth_dimmed()
         for row in self._rows.values():
             row.apply_mode(
@@ -1253,10 +2114,12 @@ class FloatingTickerWindow(QWidget):
                 red_up=red_up,
                 full_day_scale=full_day,
                 stealth_dimmed=stealth_dimmed,
+                show_vwap=show_vwap,
+                soft_amplitude_scale=soft_amp,
             )
         self.sse_sparkline.set_style_options(
             red_up=red_up,
-            full_day_scale=full_day,
+            full_day_scale=True,
             stealth_dimmed=stealth_dimmed,
         )
         amt_color = "#A1A1A6" if stealth_dimmed else "#F5F5F7"
@@ -1264,20 +2127,32 @@ class FloatingTickerWindow(QWidget):
         self._apply_sse_label_colors(amt_color, pred_color)
 
     def _is_market_idle(self) -> bool:
-        """判断当前是否明显处于休市空窗期（周末，或仅含A股/板块且处于非交易时段）"""
+        """按当前分组内各市场独立判断交易时段（覆盖 A 股午间休市 11:32–12:58 与港股闭市后休眠）。"""
         now = datetime.now()
         wd = now.weekday()  # 0=Mon .. 5=Sat, 6=Sun
         hm = now.hour * 60 + now.minute
-        # 周六 06:00 后至周一 09:00 前，A/港/美均休市
-        if (wd == 5 and hm >= 360) or wd == 6 or (wd == 0 and hm < 540):
+
+        # 周六 05:30 后至周一 08:55 前，全球 A/港/美股均休市
+        if (wd == 5 and hm >= 330) or wd == 6 or (wd == 0 and hm < 535):
             return True
+
         stocks = self.cfg.get("stocks", [])
-        has_overseas = any(s.get("market") in ("港", "美") for s in stocks)
-        if not has_overseas:
-            # 仅关注 A股/指数/ETF/板块：交易时段为 09:10-15:10
-            if hm < 550 or hm > 910:
-                return True
-        return False
+        show_sse = bool(self.cfg.get("show_sse_volume", True))
+
+        has_cn = show_sse or any(s.get("market") not in ("港", "美") for s in stocks)
+        has_hk = any(s.get("market") == "港" for s in stocks)
+        has_us = any(s.get("market") == "美" for s in stocks)
+
+        # A股/板块/ETF/指数：周一至周五 09:10-11:32 & 12:58-15:10（自动避开午间休市！）
+        is_cn_open = wd <= 4 and ((550 <= hm <= 692) or (778 <= hm <= 910))
+        # 港股：周一至周五 09:00-12:05 & 12:55-16:15
+        is_hk_open = wd <= 4 and ((540 <= hm <= 725) or (775 <= hm <= 975))
+        # 美股（兼容冬/夏令时及盘前盘后）：周一至周五 20:30 后，或周二至周六 05:15 前
+        is_us_open = (wd <= 4 and hm >= 1230) or (1 <= wd <= 5 and hm <= 315)
+
+        if (has_cn and is_cn_open) or (has_hk and is_hk_open) or (has_us and is_us_open):
+            return False
+        return True
 
     def _effective_refresh_ms(self) -> int:
         sec = max(2, int(self.cfg.get("refresh_seconds", 5)))
@@ -1295,39 +2170,79 @@ class FloatingTickerWindow(QWidget):
         if not self.isVisible():
             self._timer.stop()
             return
-        # 若交易状态切换（开盘/休市），动态同步轮询周期
+
+        # 跨自然日检测：隔夜不关软件时自动清零旧缓存并强制全量拉取，杜绝昨日数据残留
+        today_ymd = datetime.now().strftime("%Y%m%d")
+        force_rollover = False
+        if today_ymd != self._last_calendar_date:
+            self._last_calendar_date = today_ymd
+            self._manual_group_override_key = None
+            self._last_full_refresh_ts = 0.0
+            self._quote_cache.clear()
+            self._turnover_cache = None
+            force_rollover = True
+
+        # 按交易时段自动切换分组（白天 A股 / 夜间 美股）
+        if self._check_auto_group_switch(is_startup=False):
+            self._rebuild_group_tabs()
+            self._rebuild_rows(preserve_height=self._manual_height)
+            self._sync_tray_menu()
+            force_rollover = True
+
+        # 若交易状态切换（开盘/午休/休市），动态同步轮询周期
         desired_ms = self._effective_refresh_ms()
         if self._timer.interval() != desired_ms:
             self._timer.setInterval(desired_ms)
-        self.refresh_quotes(force_full=False)
+        self.refresh_quotes(force_full=force_rollover)
 
     def open_search_dialog(self) -> None:
         from widgets.search_dialog import SearchStockDialog
 
-        existing = {s["secid"] for s in self.cfg.get("stocks", [])}
-        dlg = SearchStockDialog(existing_secids=existing, parent=self)
-        dlg.stock_added.connect(self._on_stock_added)
-        dlg.stock_removed.connect(self._remove_stock)
-        screen = QApplication.screenAt(self.frameGeometry().center()) or QApplication.primaryScreen()
-        if screen:
-            avail = screen.availableGeometry()
-            if self.x() - dlg.width() - 10 >= avail.left():
-                dlg.move(self.x() - dlg.width() - 10, max(avail.top(), min(self.y(), avail.bottom() - dlg.height())))
-            else:
-                dlg.move(
-                    min(self.x() + self.width() + 10, avail.right() - dlg.width()),
-                    max(avail.top(), min(self.y(), avail.bottom() - dlg.height())),
-                )
-        dlg.exec()
+        if self._edge_collapsed:
+            self._expand_from_edge(animate=False)
+        self._modal_open = True
+        try:
+            cur_stocks = self.cfg.get("stocks", [])
+            existing = {s["secid"] for s in cur_stocks}
+            board_names = {
+                s.get("name", ""): s["secid"]
+                for s in cur_stocks
+                if s.get("market") == "板" and s.get("name")
+            }
+            cur_g = get_active_group(self.cfg)
+            dlg = SearchStockDialog(
+                existing_secids=existing,
+                existing_board_names=board_names,
+                group_name=str(cur_g.get("name") or ""),
+                parent=self,
+            )
+            dlg.stock_added.connect(self._on_stock_added)
+            dlg.stock_removed.connect(self._remove_stock)
+            screen = QApplication.screenAt(self.frameGeometry().center()) or QApplication.primaryScreen()
+            if screen:
+                avail = screen.availableGeometry()
+                if self.x() - dlg.width() - 10 >= avail.left():
+                    dlg.move(self.x() - dlg.width() - 10, max(avail.top(), min(self.y(), avail.bottom() - dlg.height())))
+                else:
+                    dlg.move(
+                        min(self.x() + self.width() + 10, avail.right() - dlg.width()),
+                        max(avail.top(), min(self.y(), avail.bottom() - dlg.height())),
+                    )
+            dlg.exec()
+        finally:
+            self._modal_open = False
+            self._rebuild_group_tabs()
+            self._sync_tray_menu()
 
     def _on_stock_added(self, stock_info: dict) -> None:
-        stocks = self.cfg.get("stocks", [])
+        stocks = get_active_group(self.cfg)["stocks"]
         if any(s["secid"] == stock_info["secid"] for s in stocks):
             return
         stocks.append(stock_info)
-        self.cfg["stocks"] = stocks
+        sync_active_stocks(self.cfg)
         save_config(self.cfg)
         self._rebuild_rows(preserve_height=self._manual_height)
+        self._rebuild_group_tabs()
         self._restart_timer()
         self.refresh_quotes(force_full=True)
 
@@ -1412,10 +2327,17 @@ class FloatingTickerWindow(QWidget):
     def _on_row_drag_finished(self, secid: str) -> None:
         save_config(self.cfg)
 
-    def _remove_stock(self, secid: str) -> None:
-        stocks = [s for s in self.cfg.get("stocks", []) if s["secid"] != secid]
-        self.cfg["stocks"] = stocks
-        if secid != SSE_SECID:
+    def _remove_stock(self, secid: str, purge_cache: bool = True) -> None:
+        cur_g = get_active_group(self.cfg)
+        stocks = [s for s in cur_g.get("stocks", []) if s["secid"] != secid]
+        cur_g["stocks"] = stocks
+        sync_active_stocks(self.cfg)
+        still_used = any(
+            s["secid"] == secid
+            for g in self.cfg.get("groups", [])
+            for s in g.get("stocks", [])
+        )
+        if purge_cache and secid != SSE_SECID and not still_used:
             self._quote_cache.pop(secid, None)
         save_config(self.cfg)
 
@@ -1428,10 +2350,12 @@ class FloatingTickerWindow(QWidget):
 
         if not stocks:
             self.scroll_area.hide()
+            self.empty_label.setText(f"「{cur_g.get('name', '自选')}」暂无标的，点 + 添加")
             self.empty_label.show()
         if not self._manual_height:
             self._auto_fit_height()
         self._apply_responsive_layout()
+        self._rebuild_group_tabs()
         self._restart_timer()
 
     def _should_full_trend_refresh(self, stocks: list[dict], fetch_turnover: bool) -> bool:
@@ -1530,8 +2454,10 @@ class FloatingTickerWindow(QWidget):
             prices=turnover.today_cum,
             compare_series=turnover.yest_cum,
             pred_value=turnover.pred_full,
+            red_up=red_up,
             full_day_scale=full_day,
             stealth_dimmed=stealth_dimmed,
+            times=turnover.today_times,
         )
 
         p_sign = "+" if turnover.pred_diff > 0 else ""
@@ -1540,15 +2466,18 @@ class FloatingTickerWindow(QWidget):
             if turnover.bj_amount > 0
             else ""
         )
-        self.sse_bar.setToolTip(
+        pred_basis = "近4日分时节奏" if turnover.hist_ratios else "昨日同期比例"
+        sse_tip = (
             f"市场成交额（沪深两市）：{amt_str} {bj_line}\n"
             f"  上证：{format_amount(turnover.sh_amount)}   深证：{format_amount(turnover.sz_amount)}\n"
             f"较昨日同期增减：{diff_str}（昨日同期 {format_amount(turnover.yest_same_time)}）\n"
-            f"预测全天成交额：{pred_str}（{p_sign}{turnover.pred_diff / 1e8:.0f}亿 / {p_sign}{turnover.pred_pct:.2f}%）\n"
+            f"预测全天成交额：{pred_str}（{p_sign}{turnover.pred_diff / 1e8:.0f}亿 / {p_sign}{turnover.pred_pct:.2f}% · {pred_basis}）\n"
             f"昨日全天成交额：{format_amount(turnover.yest_full)}\n"
-            f"图例：蓝线=今日累计  黄线=昨日累计  粉虚线=全天预计\n"
+            f"图例：亮白线=今日累计  灰线=昨日累计  灰白虚线=全天预计\n"
             f"更新时间：{turnover.updated_at}"
         )
+        self.sse_left_box.setToolTip(sse_tip)
+        self.sse_right_box.setToolTip(sse_tip)
 
     def _on_quotes_ready(
         self,
@@ -1639,7 +2568,7 @@ class FloatingTickerWindow(QWidget):
         etype = event.type()
         if etype not in (QEvent.MouseMove, QEvent.MouseButtonPress, QEvent.MouseButtonRelease):
             return super().eventFilter(watched, event)
-        if not self.isVisible() or bool(self.cfg.get("click_through", False)):
+        if not self.isVisible() or bool(self.cfg.get("click_through", False)) or self._edge_collapsed:
             return super().eventFilter(watched, event)
 
         # 只关注发生在主窗口及其内部子控件上的鼠标事件
@@ -1669,10 +2598,10 @@ class FloatingTickerWindow(QWidget):
             elif etype == QEvent.MouseButtonRelease and self._resizing_edges:
                 self._resizing_edges.clear()
                 self.unsetCursor()
-                self.cfg["window_x"] = self.x()
-                self.cfg["window_y"] = self.y()
-                self.cfg["window_width"] = self.width()
-                self.cfg["window_height"] = self.height()
+                self._expanded_geom = QRect(self.geometry())
+                if bool(self.cfg.get("edge_auto_hide", True)):
+                    self._docked_edge = self._detect_dockable_edge(self.frameGeometry())
+                self._save_window_geom_to_cfg()
                 save_config(self.cfg)
                 return True
 
@@ -1684,6 +2613,8 @@ class FloatingTickerWindow(QWidget):
             self._restart_timer()
             if bool(self.cfg.get("always_on_top", True)) and hasattr(self, "_pin_timer"):
                 self._pin_timer.start()
+            if self._edge_collapsed and hasattr(self, "_edge_cursor_poll"):
+                self._edge_cursor_poll.start()
             if time.monotonic() - self._last_refresh_ts >= 5.0:
                 self.refresh_quotes(force_full=False)
 
@@ -1692,15 +2623,24 @@ class FloatingTickerWindow(QWidget):
             self._timer.stop()
         if hasattr(self, "_pin_timer"):
             self._pin_timer.stop()
+        if hasattr(self, "_edge_hide_timer"):
+            self._edge_hide_timer.stop()
+        if hasattr(self, "_edge_cursor_poll"):
+            self._edge_cursor_poll.stop()
         super().hideEvent(event)
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
-        if not self._initializing:
+        if not self._initializing and not self._edge_collapsed and not self._edge_animating:
+            self._expanded_geom = QRect(self.geometry())
             self._apply_responsive_layout()
 
     def enterEvent(self, event) -> None:  # noqa: N802
         self._hovered = True
+        if hasattr(self, "_edge_hide_timer"):
+            self._edge_hide_timer.stop()
+        if self._edge_collapsed:
+            self._expand_from_edge(animate=True)
         self._set_toolbar_muted(False)
         if bool(self.cfg.get("stealth_color", False)):
             self._apply_row_styles()
@@ -1717,6 +2657,13 @@ class FloatingTickerWindow(QWidget):
                 self._update_sse_bar(self._turnover_cache)
         if not self._resizing_edges:
             self.unsetCursor()
+        if (
+            hasattr(self, "_edge_hide_timer")
+            and bool(self.cfg.get("edge_auto_hide", True))
+            and self._docked_edge
+            and not self._edge_collapsed
+        ):
+            self._edge_hide_timer.start()
         super().leaveEvent(event)
 
     def wheelEvent(self, event) -> None:  # noqa: N802
@@ -1725,9 +2672,19 @@ class FloatingTickerWindow(QWidget):
             self.set_opacity(float(self.cfg.get("opacity", 0.82)) + delta, debounce=True)
             event.accept()
             return
+        # 鼠标在顶栏区域滚轮快速切换分组
+        if self.header_bar.geometry().contains(self.card.mapFromParent(event.position().toPoint())):
+            step = -1 if event.angleDelta().y() > 0 else 1
+            self._cycle_group(step)
+            event.accept()
+            return
         super().wheelEvent(event)
 
     def mousePressEvent(self, event) -> None:  # noqa: N802
+        if self._edge_collapsed:
+            self._expand_from_edge(animate=True)
+            event.accept()
+            return
         if event.button() == Qt.LeftButton:
             pos = event.position().toPoint()
             edges = self._detect_resize_edges(pos)
@@ -1757,13 +2714,19 @@ class FloatingTickerWindow(QWidget):
 
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802
         if self._drag_pos is not None or self._resizing_edges:
+            was_dragging = self._drag_pos is not None
             self._drag_pos = None
             self._resizing_edges.clear()
-            self.cfg["window_x"] = self.x()
-            self.cfg["window_y"] = self.y()
-            self.cfg["window_width"] = self.width()
-            if self._manual_height:
-                self.cfg["window_height"] = self.height()
+            if was_dragging and bool(self.cfg.get("edge_auto_hide", True)):
+                edge = self._detect_dockable_edge(self.frameGeometry())
+                self._docked_edge = edge
+                if edge:
+                    self._snap_to_edge(edge)
+                else:
+                    self._expanded_geom = QRect(self.geometry())
+            else:
+                self._expanded_geom = QRect(self.geometry())
+            self._save_window_geom_to_cfg()
             save_config(self.cfg)
             self.unsetCursor()
 
@@ -1773,15 +2736,15 @@ class FloatingTickerWindow(QWidget):
             self._opacity_save_timer.stop()
         if hasattr(self, "_pin_timer"):
             self._pin_timer.stop()
+        if hasattr(self, "_edge_hide_timer"):
+            self._edge_hide_timer.stop()
+        if hasattr(self, "_edge_cursor_poll"):
+            self._edge_cursor_poll.stop()
         if hasattr(self, "_hotkey_filter"):
             self._hotkey_filter.unregister_all()
         if self._worker is not None and self._worker.isRunning():
             self._worker.wait(1500)
-        self.cfg["window_x"] = self.x()
-        self.cfg["window_y"] = self.y()
-        self.cfg["window_width"] = self.width()
-        if self._manual_height:
-            self.cfg["window_height"] = self.height()
+        self._save_window_geom_to_cfg()
         save_config(self.cfg)
         if hasattr(self, "tray_icon"):
             self.tray_icon.hide()

@@ -3,7 +3,7 @@
 ; 产出单个安装包至项目最顶层：看盘小助手_Setup.exe（免管理员权限安装，装完零解压秒开，卸载零残留）
 
 #define MyAppName "看盘小助手"
-#define MyAppVersion "1.1.0"
+#define MyAppVersion "1.2.0"
 #define MyAppPublisher "KanpanHelper"
 #define MyAppExeName "看盘小助手.exe"
 

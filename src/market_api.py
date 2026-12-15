@@ -56,7 +56,14 @@ _FETCH_POOL_LOCK = threading.Lock()
 
 # 线程本地 HTTPS/HTTP Keep-Alive 连接缓存 + 懒加载全局标准 ALPN SSL 上下文
 _TLS_LOCAL = threading.local()
-_HAS_SYSTEM_PROXY: bool | None = None
+_PROXY_CHECK_INTERVAL = 12.0
+_PROXY_STATE_LOCK = threading.Lock()
+_PROXY_STATE: dict[str, object] = {
+    "has_proxy": False,
+    "sig": ("", ""),
+    "checked_at": 0.0,
+    "gen": 0,
+}
 _SSL_CONTEXT: ssl.SSLContext | None = None
 _SSL_CONTEXT_LOCK = threading.Lock()
 
@@ -89,10 +96,10 @@ _GBK_PINYIN_LETTERS = [ch for _, ch in _GBK_PINYIN_BOUNDS]
 _FINANCE_PINYIN_OVERRIDES: dict[str, str] = {
     "行": "h", "长": "c", "重": "c", "藏": "z", "厦": "x",
     "乐": "l", "调": "t", "晟": "s", "锂": "l", "钠": "n",
-    "钴": "g", "硅": "g", "光伏": "g", "钼": "m", "钛": "t",
+    "钴": "g", "硅": "g", "钼": "m", "钛": "t",
     "镓": "j", "锗": "z", "钨": "w", "镍": "n", "锑": "t",
     "铟": "y", "锆": "g", "铂": "b", "钯": "b", "铑": "l",
-    "医药": "y", "鑫": "x", "昱": "y", "泓": "h", "睿": "r",
+    "鑫": "x", "昱": "y", "泓": "h", "睿": "r",
     "炜": "w", "昊": "h", "宸": "c", "晖": "h", "祺": "q",
 }
 
@@ -120,10 +127,12 @@ def _pinyin_initials(text: str) -> str:
                     out.append(_GBK_PINYIN_LETTERS[idx])
     return "".join(out)
 
-# 昨日两市累计成交额曲线缓存（同一自然日内不变，无需每 5 秒重复解析）
+# 昨日两市累计成交额 + 近4日历史分时节奏缓存（仅当确认当日已开盘 trade_date==今日 时写入，杜绝早盘缓存成前天）
 _YEST_TURNOVER_CACHE: dict[str, object] = {
-    "date": "",
+    "trade_date": "",
     "yest_cum": [],
+    "yest_times": [],
+    "hist_ratios": [],  # 近4个完整交易日同分钟累计成交额占全天比例的均值
 }
 
 
@@ -136,18 +145,46 @@ def _get_pool() -> ThreadPoolExecutor:
     return _FETCH_POOL
 
 
-def _has_proxy() -> bool:
-    global _HAS_SYSTEM_PROXY
-    if _HAS_SYSTEM_PROXY is None:
+def _check_proxy_state(force: bool = False) -> tuple[bool, int]:
+    """定期或出错时动态探测系统代理变化（支持中途开关 VPN/代理热切换）。"""
+    now = time.monotonic()
+    if not force and (now - float(_PROXY_STATE["checked_at"])) < _PROXY_CHECK_INTERVAL:
+        return bool(_PROXY_STATE["has_proxy"]), int(_PROXY_STATE["gen"])
+    with _PROXY_STATE_LOCK:
+        now = time.monotonic()
+        if not force and (now - float(_PROXY_STATE["checked_at"])) < _PROXY_CHECK_INTERVAL:
+            return bool(_PROXY_STATE["has_proxy"]), int(_PROXY_STATE["gen"])
         try:
             proxies = urllib.request.getproxies()
-            _HAS_SYSTEM_PROXY = bool(proxies.get("http") or proxies.get("https"))
+            sig = (str(proxies.get("http") or ""), str(proxies.get("https") or ""))
+            has_proxy = bool(sig[0] or sig[1])
         except Exception:
-            _HAS_SYSTEM_PROXY = False
-    return _HAS_SYSTEM_PROXY
+            sig = ("", "")
+            has_proxy = False
+        if sig != _PROXY_STATE["sig"]:
+            _PROXY_STATE["sig"] = sig
+            _PROXY_STATE["has_proxy"] = has_proxy
+            _PROXY_STATE["gen"] = int(_PROXY_STATE["gen"]) + 1
+        _PROXY_STATE["checked_at"] = now
+        return bool(_PROXY_STATE["has_proxy"]), int(_PROXY_STATE["gen"])
 
 
-def _get_conn(scheme: str, host: str, port: int, timeout: float) -> http.client.HTTPConnection:
+def _clear_tls_conns() -> None:
+    conns: dict[tuple[str, str, int], http.client.HTTPConnection] | None = getattr(_TLS_LOCAL, "conns", None)
+    if not conns:
+        return
+    for conn in list(conns.values()):
+        try:
+            conn.close()
+        except Exception:
+            pass
+    conns.clear()
+
+
+def _get_conn(scheme: str, host: str, port: int, timeout: float, proxy_gen: int) -> http.client.HTTPConnection:
+    if getattr(_TLS_LOCAL, "proxy_gen", -1) != proxy_gen:
+        _clear_tls_conns()
+        _TLS_LOCAL.proxy_gen = proxy_gen
     conns: dict[tuple[str, str, int], http.client.HTTPConnection] | None = getattr(_TLS_LOCAL, "conns", None)
     if conns is None:
         conns = {}
@@ -183,12 +220,13 @@ def _drop_conn(scheme: str, host: str, port: int) -> None:
 
 
 def _http_get_bytes(url: str, headers: dict | None = None, timeout: float = 5.0, retries: int = 2) -> bytes:
-    """支持 Keep-Alive 与 gzip 压缩的轻量 HTTP GET；检测到系统代理时自动回退 urllib。"""
+    """支持 Keep-Alive 与 gzip 压缩的轻量 HTTP GET；支持运行期间系统代理热切换。"""
     hdrs = headers or HEADERS
     last_err: Optional[Exception] = None
 
-    if _has_proxy():
-        for attempt in range(retries):
+    for attempt in range(retries):
+        has_proxy, proxy_gen = _check_proxy_state(force=(attempt > 0))
+        if has_proxy:
             try:
                 req = urllib.request.Request(url, headers=hdrs)
                 with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -198,11 +236,11 @@ def _http_get_bytes(url: str, headers: dict | None = None, timeout: float = 5.0,
                     return data
             except Exception as e:
                 last_err = e
+                _check_proxy_state(force=True)
                 if attempt < retries - 1:
                     time.sleep(0.18 * (attempt + 1))
-        raise last_err or RuntimeError("Request failed")
+                continue
 
-    for attempt in range(retries):
         cur_url = url
         try:
             for _redirect in range(3):
@@ -214,7 +252,7 @@ def _http_get_bytes(url: str, headers: dict | None = None, timeout: float = 5.0,
                 if parsed.query:
                     path = f"{path}?{parsed.query}"
 
-                conn = _get_conn(scheme, host, port, timeout)
+                conn = _get_conn(scheme, host, port, timeout, proxy_gen)
                 try:
                     conn.request("GET", path, headers=hdrs)
                     resp = conn.getresponse()
@@ -225,7 +263,7 @@ def _http_get_bytes(url: str, headers: dict | None = None, timeout: float = 5.0,
                 ):
                     # 复用连接可能已被服务端关闭，丢弃后立即新建重试一次
                     _drop_conn(scheme, host, port)
-                    conn = _get_conn(scheme, host, port, timeout)
+                    conn = _get_conn(scheme, host, port, timeout, proxy_gen)
                     conn.request("GET", path, headers=hdrs)
                     resp = conn.getresponse()
                     raw = resp.read()
@@ -248,6 +286,7 @@ def _http_get_bytes(url: str, headers: dict | None = None, timeout: float = 5.0,
             host = parsed.hostname or ""
             port = parsed.port or (443 if scheme == "https" else 80)
             _drop_conn(scheme, host, port)
+            _check_proxy_state(force=True)
             if attempt < retries - 1:
                 time.sleep(0.15 * (attempt + 1))
     raise last_err or RuntimeError("Request failed")
@@ -307,6 +346,8 @@ class StockQuote:
     change_pct: float = 0.0
     decimal: int = 2
     trends: list[float] = field(default_factory=list)
+    times: list[str] = field(default_factory=list)
+    avg_prices: list[float] = field(default_factory=list)
     volumes: list[float] = field(default_factory=list)
     amounts: list[float] = field(default_factory=list)
     total_volume: float = 0.0
@@ -316,6 +357,7 @@ class StockQuote:
     trends_total: int = 241
     high: float = 0.0
     low: float = 0.0
+    trade_date: str = ""
     last_time: str = ""
     updated_at: str = ""
     error: str = ""
@@ -324,7 +366,10 @@ class StockQuote:
 @dataclass
 class MarketTurnover:
     today_cum: list[float] = field(default_factory=list)
+    today_times: list[str] = field(default_factory=list)
     yest_cum: list[float] = field(default_factory=list)
+    yest_times: list[str] = field(default_factory=list)
+    hist_ratios: list[float] = field(default_factory=list)
     today_total: float = 0.0
     yest_same_time: float = 0.0
     yest_full: float = 0.0
@@ -335,6 +380,7 @@ class MarketTurnover:
     sh_amount: float = 0.0
     sz_amount: float = 0.0
     bj_amount: float = 0.0
+    trade_date: str = ""
     updated_at: str = ""
     error: str = ""
 
@@ -390,6 +436,87 @@ def _secid_to_tencent(secid: str) -> tuple[str, bool]:
     return "", False
 
 
+_INDEX_SECIDS = {
+    "1.000001", "0.399001", "0.399006", "1.000300", "1.000016",
+    "1.000688", "1.000905", "1.000852", "0.899050", "0.399005",
+}
+
+
+def is_index_secid(secid: str, market: str = "", code: str = "") -> bool:
+    if market == "指" or secid in _INDEX_SECIDS:
+        return True
+    if secid.startswith("1.000") and len(code or secid.split(".")[-1]) == 6:
+        return True
+    if secid.startswith("0.399"):
+        return True
+    return False
+
+
+def _tcode_for_qt(tcode: str) -> str:
+    """qt.gtimg.cn 对美股要求去掉 .OQ/.N/.AM 后缀（如 usNVDA.OQ -> usNVDA）。"""
+    if tcode.startswith("us") and "." in tcode:
+        return tcode.split(".", 1)[0]
+    return tcode
+
+
+def _extract_qt_trade_date(parts: list[str] | None) -> str:
+    """从 qt.gtimg.cn 快照 parts[30] 提取 YYYYMMDD 交易日期。"""
+    if not parts or len(parts) <= 30 or not parts[30]:
+        return ""
+    digits = "".join(ch for ch in parts[30] if ch.isdigit())
+    return digits[:8] if len(digits) >= 8 else ""
+
+
+def _compute_intraday_vwap(
+    prices: list[float],
+    cum_vols: list[float],
+    cum_amts: list[float],
+    market: str,
+    secid: str,
+) -> list[float]:
+    """
+    计算分时均价线（VWAP）：
+    - A股/ETF/港股/美股：优先用 累计成交额 / (累计成交量 * 单位乘数)，并做合理区间校验；
+    - 指数/板块或缺失成交额时：平滑回退为分时累计均价，避免把成分股均价画到指数点位上。
+    """
+    n = len(prices)
+    if n == 0:
+        return []
+    use_mean_only = (
+        market == "板"
+        or is_index_secid(secid, market)
+        or len(cum_vols) != n
+        or len(cum_amts) != n
+    )
+    vol_mult = 1.0 if market in ("港", "美") else 100.0
+
+    avgs: list[float] = []
+    running_sum = 0.0
+    last_valid = prices[0]
+    for i, p in enumerate(prices):
+        running_sum += p
+        mean_p = running_sum / (i + 1)
+        if use_mean_only:
+            avgs.append(mean_p)
+            last_valid = mean_p
+            continue
+        cv = cum_vols[i]
+        ca = cum_amts[i]
+        if cv > 0 and ca > 0:
+            vwap = ca / (cv * vol_mult)
+            if 0.55 * p <= vwap <= 1.85 * p:
+                avgs.append(vwap)
+                last_valid = vwap
+                continue
+        # 若首笔量额异常或为未标记的指数，回退累计均价
+        if i == 0:
+            avgs.append(mean_p)
+            last_valid = mean_p
+        else:
+            avgs.append(mean_p if abs(last_valid - p) > p * 0.4 else last_valid)
+    return avgs
+
+
 def _parse_tencent_day_payload(
     payload: dict,
     secid: str,
@@ -402,23 +529,33 @@ def _parse_tencent_day_payload(
     node = (payload.get("data") or {}).get(tcode) or {}
     qt_list = (node.get("qt") or {}).get(tcode) or []
 
+    trade_date = ""
     if is_day_api:
         days = node.get("data") or []
         raw_data = []
         for d in days:
             if isinstance(d, dict) and d.get("data"):
                 raw_data = d["data"]
+                trade_date = str(d.get("date") or "")[:8]
                 break
     else:
-        raw_data = (node.get("data") or {}).get("data") or []
+        data_obj = node.get("data") or {}
+        raw_data = data_obj.get("data") or []
+        trade_date = str(data_obj.get("date") or "")[:8]
+
+    if not trade_date:
+        trade_date = _extract_qt_trade_date(qt_list)
 
     name = qt_list[1] if len(qt_list) > 1 and qt_list[1] else (fallback_name or code)
     pre_close = float(qt_list[4]) if len(qt_list) > 4 and qt_list[4] else 0.0
     qt_price = float(qt_list[3]) if len(qt_list) > 3 and qt_list[3] else 0.0
 
     prices: list[float] = []
+    times: list[str] = []
     volumes: list[float] = []
     amounts: list[float] = []
+    cum_vols: list[float] = []
+    cum_amts: list[float] = []
     prev_cum_vol = 0.0
     prev_cum_amt = 0.0
     last_time = ""
@@ -440,10 +577,14 @@ def _parse_tencent_day_payload(
                     da = max(0.0, cum_a - prev_cum_amt)
                     prev_cum_vol = max(prev_cum_vol, cum_v)
                     prev_cum_amt = max(prev_cum_amt, cum_a)
+                    t_fmt = f"{t_str[:2]}:{t_str[2:]}" if len(t_str) == 4 else t_str
                     prices.append(p)
+                    times.append(t_fmt)
                     volumes.append(dv)
                     amounts.append(da)
-                    last_time = f"{t_str[:2]}:{t_str[2:]}" if len(t_str) == 4 else t_str
+                    cum_vols.append(prev_cum_vol)
+                    cum_amts.append(prev_cum_amt)
+                    last_time = t_fmt
             except ValueError:
                 continue
 
@@ -457,13 +598,9 @@ def _parse_tencent_day_payload(
     change_pct = (change / pre_close * 100.0) if pre_close > 0 else 0.0
     trends_total = 331 if market == "港" else 241
 
-    qt_amt_yuan = 0.0
-    if len(qt_list) > 37 and qt_list[37]:
-        try:
-            qt_amt_yuan = float(qt_list[37]) * 10000.0
-        except ValueError:
-            pass
+    qt_amt_yuan = _extract_qt_amount_yuan(qt_list, tcode=tcode)
     total_amount = max(prev_cum_amt, qt_amt_yuan)
+    avg_prices = _compute_intraday_vwap(prices, cum_vols, cum_amts, market, secid)
 
     _RESOLVED_TCODE_MAP[secid] = tcode
     return StockQuote(
@@ -477,6 +614,8 @@ def _parse_tencent_day_payload(
         change_pct=change_pct,
         decimal=decimal,
         trends=prices,
+        times=times,
+        avg_prices=avg_prices,
         volumes=volumes,
         amounts=amounts,
         total_volume=prev_cum_vol,
@@ -486,6 +625,7 @@ def _parse_tencent_day_payload(
         trends_total=max(trends_total, len(prices)),
         high=max(prices) if prices else price,
         low=min(prices) if prices else price,
+        trade_date=trade_date,
         last_time=last_time,
         updated_at=datetime.now().strftime("%H:%M:%S"),
     )
@@ -556,14 +696,19 @@ def _fetch_tencent_us(
                 continue
 
             raw_data = latest_day.get("data") or []
+            trade_date = str(latest_day.get("date") or "")[:8] or _extract_qt_trade_date(qt_list)
             name = qt_list[1] if len(qt_list) > 1 and qt_list[1] else (fallback_name or code)
             pre_close = float(qt_list[4]) if len(qt_list) > 4 and qt_list[4] else 0.0
             qt_price = float(qt_list[3]) if len(qt_list) > 3 and qt_list[3] else 0.0
 
             prices: list[float] = []
+            times: list[str] = []
             volumes: list[float] = []
             amounts: list[float] = []
+            cum_vols: list[float] = []
+            cum_amts: list[float] = []
             prev_cum_vol = 0.0
+            prev_cum_amt = 0.0
             last_time = ""
 
             for row in raw_data:
@@ -576,10 +721,16 @@ def _fetch_tencent_us(
                         if p > 0:
                             dv = max(0.0, cum_v - prev_cum_vol)
                             prev_cum_vol = max(prev_cum_vol, cum_v)
+                            da = dv * p
+                            prev_cum_amt += da
+                            t_fmt = f"{t_str[:2]}:{t_str[2:]}" if len(t_str) == 4 else t_str
                             prices.append(p)
+                            times.append(t_fmt)
                             volumes.append(dv)
-                            amounts.append(dv * p)
-                            last_time = f"{t_str[:2]}:{t_str[2:]}" if len(t_str) == 4 else t_str
+                            amounts.append(da)
+                            cum_vols.append(prev_cum_vol)
+                            cum_amts.append(prev_cum_amt)
+                            last_time = t_fmt
                     except ValueError:
                         continue
 
@@ -591,7 +742,8 @@ def _fetch_tencent_us(
             price = qt_price if qt_price > 0 else prices[-1]
             change = price - pre_close if pre_close > 0 else 0.0
             change_pct = (change / pre_close * 100.0) if pre_close > 0 else 0.0
-            total_amount = sum(amounts)
+            total_amount = prev_cum_amt
+            avg_prices = _compute_intraday_vwap(prices, cum_vols, cum_amts, market, secid)
 
             _RESOLVED_TCODE_MAP[secid] = cand
             return StockQuote(
@@ -605,6 +757,8 @@ def _fetch_tencent_us(
                 change_pct=change_pct,
                 decimal=2,
                 trends=prices,
+                times=times,
+                avg_prices=avg_prices,
                 volumes=volumes,
                 amounts=amounts,
                 total_volume=prev_cum_vol,
@@ -614,6 +768,7 @@ def _fetch_tencent_us(
                 trends_total=max(391, len(prices)),
                 high=max(prices),
                 low=min(prices),
+                trade_date=trade_date,
                 last_time=last_time,
                 updated_at=datetime.now().strftime("%H:%M:%S"),
             )
@@ -632,7 +787,7 @@ def _fetch_eastmoney_trend(
         "https://push2.eastmoney.com/api/qt/stock/trends2/get"
         f"?secid={urllib.parse.quote(secid)}"
         "&fields1=f1,f2,f3,f4,f5,f6,f7,f8,f9,f10,f11,f12,f13"
-        "&fields2=f51,f53,f56,f57"
+        "&fields2=f51,f53,f56,f57,f58"
         "&ndays=1&iscr=0"
     )
     try:
@@ -649,11 +804,15 @@ def _fetch_eastmoney_trend(
         raw_trends = data.get("trends") or []
 
         prices: list[float] = []
+        times: list[str] = []
+        avg_prices: list[float] = []
         volumes: list[float] = []
         amounts: list[float] = []
         total_volume = 0.0
         total_amount = 0.0
         last_time = ""
+        trade_date = ""
+        running_sum = 0.0
         for item in raw_trends:
             parts = item.split(",")
             if len(parts) >= 2:
@@ -661,9 +820,20 @@ def _fetch_eastmoney_trend(
                     p = float(parts[1])
                     if p > 0:
                         prices.append(p)
+                        running_sum += p
                         last_time = parts[0]
+                        t_hhmm = parts[0].split(" ")[-1][:5] if " " in parts[0] else parts[0][:5]
+                        times.append(t_hhmm)
+                        if not trade_date and len(parts[0]) >= 10:
+                            digits = "".join(ch for ch in parts[0][:10] if ch.isdigit())
+                            if len(digits) == 8:
+                                trade_date = digits
                         v = max(0.0, float(parts[2])) if len(parts) >= 3 and parts[2] else 0.0
                         a = max(0.0, float(parts[3])) if len(parts) >= 4 and parts[3] else 0.0
+                        avg_v = float(parts[4]) if len(parts) >= 5 and parts[4] else 0.0
+                        if not (0.55 * p <= avg_v <= 1.85 * p):
+                            avg_v = running_sum / len(prices)
+                        avg_prices.append(avg_v)
                         volumes.append(v)
                         amounts.append(a)
                         total_volume += v
@@ -686,6 +856,8 @@ def _fetch_eastmoney_trend(
             change_pct=change_pct,
             decimal=decimal,
             trends=prices,
+            times=times,
+            avg_prices=avg_prices,
             volumes=volumes,
             amounts=amounts,
             total_volume=total_volume,
@@ -695,6 +867,7 @@ def _fetch_eastmoney_trend(
             trends_total=max(trends_total, len(prices), 1),
             high=max(prices) if prices else price,
             low=min(prices) if prices else price,
+            trade_date=trade_date,
             last_time=last_time,
             updated_at=datetime.now().strftime("%H:%M:%S"),
         )
@@ -738,6 +911,15 @@ def _load_ths_boards() -> list[tuple[str, str, str, str]]:
         if boards:
             _THS_BOARD_CACHE = boards
         return _THS_BOARD_CACHE
+
+
+def get_cached_board_secid(secid: str) -> str:
+    """若概念板块已解析过真实代码，直接返回 ths.88xxxx；否则返回原值（不发网络请求）。"""
+    if not secid.startswith("ths_gn."):
+        return secid
+    gn_code = secid.split(".", 1)[1]
+    mapped = _THS_GN_CODE_MAP.get(gn_code)
+    return f"ths.{mapped}" if mapped else secid
 
 
 def resolve_board_secid(secid: str) -> str:
@@ -789,9 +971,11 @@ def _fetch_ths_board_trend(
 
         name = node.get("name") or fallback_name or bk_code
         pre_close = float(node.get("pre") or 0.0)
+        trade_date = str(node.get("date") or "")[:8]
         data_str = node.get("data") or ""
 
         prices: list[float] = []
+        times: list[str] = []
         volumes: list[float] = []
         amounts: list[float] = []
         total_amount = 0.0
@@ -809,12 +993,14 @@ def _fetch_ths_board_trend(
                     amt = float(parts[2]) if len(parts) >= 3 and parts[2] else 0.0
                     vol = float(parts[4]) / 100.0 if len(parts) >= 5 and parts[4] else 0.0  # 股转手
                     if p > 0:
+                        t_fmt = f"{t_str[:2]}:{t_str[2:]}" if len(t_str) == 4 else t_str
                         prices.append(p)
+                        times.append(t_fmt)
                         amounts.append(max(0.0, amt))
                         volumes.append(max(0.0, vol))
                         total_amount += max(0.0, amt)
                         total_volume += max(0.0, vol)
-                        last_time = f"{t_str[:2]}:{t_str[2:]}" if len(t_str) == 4 else t_str
+                        last_time = t_fmt
                 except ValueError:
                     continue
 
@@ -824,6 +1010,7 @@ def _fetch_ths_board_trend(
         price = prices[-1]
         change = price - pre_close if pre_close > 0 else 0.0
         change_pct = (change / pre_close * 100.0) if pre_close > 0 else 0.0
+        avg_prices = _compute_intraday_vwap(prices, [], [], "板", secid)
 
         return StockQuote(
             secid=secid,
@@ -836,6 +1023,8 @@ def _fetch_ths_board_trend(
             change_pct=change_pct,
             decimal=2,
             trends=prices,
+            times=times,
+            avg_prices=avg_prices,
             volumes=volumes,
             amounts=amounts,
             total_volume=total_volume,
@@ -845,6 +1034,7 @@ def _fetch_ths_board_trend(
             trends_total=max(241, len(prices)),
             high=max(prices),
             low=min(prices),
+            trade_date=trade_date,
             last_time=last_time,
             updated_at=datetime.now().strftime("%H:%M:%S"),
         )
@@ -931,47 +1121,221 @@ def _fetch_tencent_batch_qt(tcodes: list[str]) -> dict[str, list[str]]:
     return parsed
 
 
-def _parse_day_amounts(payload: dict, tcode: str) -> tuple[list[float], list[float]]:
+def _parse_day_series(payload: dict, tcode: str) -> list[tuple[str, list[str], list[float]]]:
+    """解析 day/query 全部历史交易日，返回 [(YYYYMMDD, [HH:MM, ...], [cum_amt, ...]), ...]"""
     days = ((payload.get("data") or {}).get(tcode) or {}).get("data") or []
-    if not days:
-        return [], []
-
-    def _parse_day(day_obj: dict) -> list[float]:
+    out: list[tuple[str, list[str], list[float]]] = []
+    for day_obj in days:
+        if not isinstance(day_obj, dict):
+            continue
+        d_str = str(day_obj.get("date") or "")[:8]
+        times: list[str] = []
         vals: list[float] = []
         for row in day_obj.get("data") or []:
             parts = row.split()
             if len(parts) >= 4:
                 try:
+                    t_raw = parts[0]
+                    t_fmt = f"{t_raw[:2]}:{t_raw[2:]}" if len(t_raw) == 4 else t_raw
                     vals.append(float(parts[3]))
+                    times.append(t_fmt)
                 except ValueError:
                     continue
-        return vals
-
-    today_vals = _parse_day(days[0]) if len(days) >= 1 else []
-    yest_vals = _parse_day(days[1]) if len(days) >= 2 else []
-    return today_vals, yest_vals
+        if vals:
+            out.append((d_str, times, vals))
+    return out
 
 
-def _extract_qt_amount_yuan(parts: list[str] | None) -> float:
+def _parse_day_amounts(payload: dict, tcode: str) -> tuple[str, list[float], str, list[float]]:
+    """返回 (day0_date, day0_vals, day1_date, day1_vals)，显式附带 YYYYMMDD 交易日期。"""
+    series = _parse_day_series(payload, tcode)
+    d0_date, _t0, d0_vals = series[0] if len(series) >= 1 else ("", [], [])
+    d1_date, _t1, d1_vals = series[1] if len(series) >= 2 else ("", [], [])
+    return d0_date, d0_vals, d1_date, d1_vals
+
+
+def _extract_qt_amount_yuan(parts: list[str] | None, tcode: str = "") -> float:
     if parts and len(parts) > 37 and parts[37]:
         try:
-            return float(parts[37]) * 10000.0
+            val = float(parts[37])
+            # 港股 qt parts[37] 单位本身就是港元；A股/指数单位为万元
+            if tcode.startswith("hk"):
+                return val
+            return val * 10000.0
         except ValueError:
             pass
     return 0.0
 
 
-def _build_turnover(
-    sh_t: list[float],
-    sz_t: list[float],
+def _extract_qt_hms(parts: list[str] | None) -> tuple[str, int]:
+    """从 qt.gtimg.cn parts[30] 提取 ('HH:MM', second) 用于精确同期对齐与秒级插值。"""
+    if not parts or len(parts) <= 30 or not parts[30]:
+        return "", 0
+    digits = "".join(ch for ch in parts[30] if ch.isdigit())
+    if len(digits) >= 14:
+        hhmm = f"{digits[8:10]}:{digits[10:12]}"
+        sec = min(59, max(0, int(digits[12:14])))
+        return hhmm, sec
+    return "", 0
+
+
+def _merge_sh_sz_day(
+    sh_times: list[str], sh_vals: list[float], sz_times: list[str], sz_vals: list[float]
+) -> tuple[list[str], list[float]]:
+    """按精确 HH:MM 时间戳对齐合并上证+深证累计成交额曲线。"""
+    if not sh_vals or not sz_vals:
+        return [], []
+    if sh_times and sz_times and len(sh_times) == len(sh_vals) and len(sz_times) == len(sz_vals):
+        sz_map = dict(zip(sz_times, sz_vals))
+        merged_t: list[str] = []
+        merged_v: list[float] = []
+        for t, sv in zip(sh_times, sh_vals):
+            zv = sz_map.get(t)
+            if zv is not None:
+                merged_t.append(t)
+                merged_v.append(sv + zv)
+        if merged_v:
+            return merged_t, merged_v
+    n = min(len(sh_vals), len(sz_vals))
+    return (sh_times[:n] if sh_times else []), [sh_vals[i] + sz_vals[i] for i in range(n)]
+
+
+def _compute_hist_ratios(
+    sh_hist: list[tuple[str, list[str], list[float]]],
+    sz_hist: list[tuple[str, list[str], list[float]]],
+    ref_times: list[str],
+) -> list[float]:
+    """
+    基于近 4 个完整历史交易日计算每一分钟累计成交额占全天成交额的平均比例曲线，
+    避免单日（昨日上午/下午放缩量畸形）导致预测全天成交额偏离上千亿。
+    """
+    if not ref_times:
+        return []
+    day_ratio_maps: list[dict[str, float]] = []
+    # 按日期匹配上证与深证完整历史日
+    sz_by_date = {d: (ts, vs) for d, ts, vs in sz_hist}
+    for d, sh_ts, sh_vs in sh_hist:
+        sz_entry = sz_by_date.get(d)
+        if not sz_entry:
+            continue
+        sz_ts, sz_vs = sz_entry
+        m_ts, m_vs = _merge_sh_sz_day(sh_ts, sh_vs, sz_ts, sz_vs)
+        if len(m_vs) < 200 or m_vs[-1] <= 0:
+            continue
+        full_v = m_vs[-1]
+        day_ratio_maps.append({t: (v / full_v) for t, v in zip(m_ts, m_vs)})
+
+    if not day_ratio_maps:
+        return []
+
+    ratios: list[float] = []
+    prev_r = 0.0
+    for t in ref_times:
+        vals = [rm[t] for rm in day_ratio_maps if t in rm]
+        if vals:
+            r = sum(vals) / len(vals)
+            prev_r = max(prev_r, r)
+            ratios.append(min(1.0, prev_r))
+        else:
+            ratios.append(prev_r)
+    if ratios:
+        ratios[-1] = 1.0
+    return ratios
+
+
+def _calc_turnover_prediction(
+    today_total: float,
+    cur_time: str,
+    cur_sec: int,
+    n_today: int,
     yest_cum: list[float],
+    yest_times: list[str],
+    hist_ratios: list[float],
+) -> tuple[float, float, float, float, float]:
+    """
+    精确计算 (yest_same_time, diff_same_time, pred_full, pred_diff, pred_pct)：
+    1. 优先按 HH:MM 在昨日曲线中精确定位，并对当前分钟内秒数做线性插值（消除 5 秒刷新跨秒锯齿）；
+    2. 全天预测优先使用近 4 日平均分时占比曲线（平滑单日早/午盘分布波动），开盘前 3 分钟温和阻尼防爆表。
+    """
+    ny = len(yest_cum)
+    yest_full = yest_cum[-1] if yest_cum else 0.0
+    if today_total <= 0 or ny == 0:
+        return 0.0, 0.0, today_total, 0.0, 0.0
+
+    # 定位当前分钟在昨日曲线中的索引
+    idx = -1
+    if cur_time and yest_times:
+        try:
+            idx = yest_times.index(cur_time)
+        except ValueError:
+            # 寻找 <= cur_time 的最近点
+            for i, yt in enumerate(yest_times):
+                if yt <= cur_time:
+                    idx = i
+                else:
+                    break
+    if idx < 0:
+        idx = min(max(0, n_today - 1), ny - 1)
+
+    # 盘中秒级平滑插值（仅在非收市末点且当前分钟未结束时）
+    frac = 0.0
+    if idx < ny - 1 and cur_sec > 0 and cur_time and cur_time not in ("11:30", "15:00"):
+        frac = min(1.0, max(0.0, cur_sec / 60.0))
+
+    yest_same = yest_cum[idx]
+    if frac > 0.0 and idx + 1 < ny:
+        yest_same = yest_cum[idx] + (yest_cum[idx + 1] - yest_cum[idx]) * frac
+
+    diff_same = today_total - yest_same if yest_same > 0 else 0.0
+
+    # 已收盘（到达 15:00 或曲线末点）直接等于当日实际总额
+    if idx >= ny - 1 or (cur_time and cur_time >= "15:00"):
+        pred_full = today_total
+    else:
+        # 使用近 4 日平均分时占比曲线（若缺失则回退昨日占比）
+        r_cur = 0.0
+        if hist_ratios and len(hist_ratios) == ny:
+            r0 = hist_ratios[idx]
+            r1 = hist_ratios[idx + 1] if idx + 1 < ny else 1.0
+            r_cur = r0 + (r1 - r0) * frac
+        elif yest_full > 0 and yest_same > 0:
+            r_cur = yest_same / yest_full
+
+        if r_cur >= 0.995:
+            pred_full = today_total
+        elif r_cur >= 0.04:
+            pred_full = today_total / r_cur
+        elif r_cur > 0.0 and yest_full > 0:
+            # 开盘前 3 分钟温和阻尼融合：避免 09:30 竞价单分钟放量预测出极端畸形数字
+            w = r_cur / 0.04
+            raw_pred = today_total / r_cur
+            shift_pred = max(today_total, yest_full + diff_same)
+            pred_full = w * raw_pred + (1.0 - w) * shift_pred
+        else:
+            pred_full = today_total
+
+    pred_diff = (pred_full - yest_full) if yest_full > 0 else 0.0
+    pred_pct = (pred_diff / yest_full * 100.0) if yest_full > 0 else 0.0
+    return yest_same, diff_same, pred_full, pred_diff, pred_pct
+
+
+def _build_turnover(
+    sh_times: list[str],
+    sh_t: list[float],
+    sz_times: list[str],
+    sz_t: list[float],
+    yest_times: list[str],
+    yest_cum: list[float],
+    hist_ratios: list[float],
     sh_rt: float,
     sz_rt: float,
     bj_rt: float,
+    cur_qt_hhmm: str = "",
+    cur_qt_sec: int = 0,
+    trade_date: str = "",
 ) -> MarketTurnover:
-    n = min(len(sh_t), len(sz_t))
-    ny = len(yest_cum)
-    today_cum = [sh_t[i] + sz_t[i] for i in range(n)]
+    today_times, today_cum = _merge_sh_sz_day(sh_times, sh_t, sz_times, sz_t)
+    n = len(today_cum)
 
     sh_amt = max(sh_t[-1] if sh_t else 0.0, sh_rt)
     sz_amt = max(sz_t[-1] if sz_t else 0.0, sz_rt)
@@ -979,22 +1343,24 @@ def _build_turnover(
     if today_cum and today_total > today_cum[-1]:
         today_cum[-1] = today_total
 
+    cur_time = cur_qt_hhmm or (today_times[-1] if today_times else "")
+    yest_same, diff_same, pred_full, pred_diff, pred_pct = _calc_turnover_prediction(
+        today_total=today_total,
+        cur_time=cur_time,
+        cur_sec=cur_qt_sec,
+        n_today=n,
+        yest_cum=yest_cum,
+        yest_times=yest_times,
+        hist_ratios=hist_ratios,
+    )
     yest_full = yest_cum[-1] if yest_cum else 0.0
-    yest_same = yest_cum[min(n - 1, ny - 1)] if (n > 0 and ny > 0) else 0.0
-    diff_same = (today_total - yest_same) if (today_total > 0 and yest_same > 0) else 0.0
-
-    if yest_same > 0 and yest_full > 0:
-        pred_full = yest_full * (today_total / yest_same)
-        pred_diff = pred_full - yest_full
-        pred_pct = (pred_diff / yest_full) * 100.0
-    else:
-        pred_full = today_total
-        pred_diff = 0.0
-        pred_pct = 0.0
 
     return MarketTurnover(
         today_cum=today_cum,
+        today_times=today_times,
         yest_cum=list(yest_cum),
+        yest_times=list(yest_times),
+        hist_ratios=list(hist_ratios),
         today_total=today_total,
         yest_same_time=yest_same,
         yest_full=yest_full,
@@ -1005,6 +1371,7 @@ def _build_turnover(
         sh_amount=sh_amt,
         sz_amount=sz_amt,
         bj_amount=bj_rt,
+        trade_date=trade_date,
         updated_at=datetime.now().strftime("%H:%M:%S"),
     )
 
@@ -1039,17 +1406,23 @@ def fetch_all_trends(stock_items: list[dict]) -> dict[str, StockQuote]:
     return results
 
 
-def _parse_minute_amounts(payload: dict, tcode: str) -> list[float]:
-    raw = (((payload.get("data") or {}).get(tcode) or {}).get("data") or {}).get("data") or []
+def _parse_minute_amounts(payload: dict, tcode: str) -> tuple[str, list[str], list[float]]:
+    data_obj = ((payload.get("data") or {}).get(tcode) or {}).get("data") or {}
+    d_str = str(data_obj.get("date") or "")[:8]
+    raw = data_obj.get("data") or []
+    times: list[str] = []
     vals: list[float] = []
     for row in raw:
         parts = row.split()
         if len(parts) >= 4:
             try:
+                t_raw = parts[0]
+                t_fmt = f"{t_raw[:2]}:{t_raw[2:]}" if len(t_raw) == 4 else t_raw
                 vals.append(float(parts[3]))
+                times.append(t_fmt)
             except ValueError:
                 continue
-    return vals
+    return d_str, times, vals
 
 
 def _fetch_index_turnover_payload(tcode: str, prefer_minute: bool) -> tuple[dict, bool]:
@@ -1061,7 +1434,8 @@ def _fetch_index_turnover_payload(tcode: str, prefer_minute: bool) -> tuple[dict
                 timeout=5.0,
                 retries=1,
             )
-            if _parse_minute_amounts(pl, tcode):
+            _d, _ts, vals = _parse_minute_amounts(pl, tcode)
+            if vals:
                 return pl, False
         except Exception:
             pass
@@ -1073,16 +1447,98 @@ def _fetch_index_turnover_payload(tcode: str, prefer_minute: bool) -> tuple[dict
     return pl, True
 
 
-def fetch_market_turnover() -> MarketTurnover:
-    """获取沪深两市（上证+深证）今日 vs 昨日累计成交额双曲线、较昨日同期增减与预测全天成交额"""
-    pool = _get_pool()
-    today_str = datetime.now().strftime("%Y-%m-%d")
-    cached_yest: list[float] = (
-        _YEST_TURNOVER_CACHE["yest_cum"]  # type: ignore[assignment]
-        if _YEST_TURNOVER_CACHE.get("date") == today_str and _YEST_TURNOVER_CACHE.get("yest_cum")
-        else []
+def _get_cached_turnover_refs(today_yyyymmdd: str) -> tuple[list[float], list[str], list[float]]:
+    if _YEST_TURNOVER_CACHE.get("trade_date") == today_yyyymmdd and _YEST_TURNOVER_CACHE.get("yest_cum"):
+        return (
+            _YEST_TURNOVER_CACHE["yest_cum"],  # type: ignore[return-value]
+            _YEST_TURNOVER_CACHE["yest_times"],  # type: ignore[return-value]
+            _YEST_TURNOVER_CACHE["hist_ratios"],  # type: ignore[return-value]
+        )
+    return [], [], []
+
+
+def _assemble_turnover_from_payloads(
+    sh_payload: dict,
+    sh_is_day: bool,
+    sz_payload: dict,
+    sz_is_day: bool,
+    qt_map: dict[str, list[str]],
+    today_yyyymmdd: str,
+    cached_yest: list[float],
+    cached_yest_times: list[str],
+    cached_hist_ratios: list[float],
+) -> MarketTurnover:
+    if sh_is_day:
+        sh_series = _parse_day_series(sh_payload, "sh000001")
+        sh_date, sh_times, sh_t = sh_series[0] if sh_series else ("", [], [])
+        sh_hist = sh_series[1:]
+    else:
+        sh_date, sh_times, sh_t = _parse_minute_amounts(sh_payload, "sh000001")
+        sh_hist = []
+
+    if sz_is_day:
+        sz_series = _parse_day_series(sz_payload, "sz399001")
+        sz_date, sz_times, sz_t = sz_series[0] if sz_series else ("", [], [])
+        sz_hist = sz_series[1:]
+    else:
+        sz_date, sz_times, sz_t = _parse_minute_amounts(sz_payload, "sz399001")
+        sz_hist = []
+
+    trade_date = sh_date or sz_date
+
+    if sh_hist and sz_hist:
+        _yd_sh, sh_y_ts, sh_y_vs = sh_hist[0]
+        _yd_sz, sz_y_ts, sz_y_vs = sz_hist[0]
+        yest_times, yest_cum = _merge_sh_sz_day(sh_y_ts, sh_y_vs, sz_y_ts, sz_y_vs)
+        hist_ratios = _compute_hist_ratios(sh_hist, sz_hist, yest_times)
+        # 仅当 day[0] 确认为今日交易数据时，才把 day[1](真·昨日)与近4日分时占比写入当日缓存；
+        # 盘前(9:30前)或休市日 day[0] 还是昨天、day[1] 是前天，绝不污染今日缓存！
+        if sh_date == today_yyyymmdd and sz_date == today_yyyymmdd and yest_cum:
+            _YEST_TURNOVER_CACHE["trade_date"] = today_yyyymmdd
+            _YEST_TURNOVER_CACHE["yest_cum"] = yest_cum
+            _YEST_TURNOVER_CACHE["yest_times"] = yest_times
+            _YEST_TURNOVER_CACHE["hist_ratios"] = hist_ratios
+    else:
+        yest_cum = cached_yest
+        yest_times = cached_yest_times
+        hist_ratios = cached_hist_ratios
+
+    # 只有 qt 快照与分时属于同一交易日时才叠加实时额与时间戳，防止跨日混用
+    sh_qt = qt_map.get("sh000001")
+    sz_qt = qt_map.get("sz399001")
+    bj_qt = qt_map.get("bj899050")
+    sh_qt_date = _extract_qt_trade_date(sh_qt)
+    sz_qt_date = _extract_qt_trade_date(sz_qt)
+    same_sh = not trade_date or not sh_qt_date or sh_qt_date == trade_date
+    same_sz = not trade_date or not sz_qt_date or sz_qt_date == trade_date
+    sh_rt = _extract_qt_amount_yuan(sh_qt, "sh000001") if same_sh else 0.0
+    sz_rt = _extract_qt_amount_yuan(sz_qt, "sz399001") if same_sz else 0.0
+    bj_rt = _extract_qt_amount_yuan(bj_qt, "bj899050") if (not trade_date or not _extract_qt_trade_date(bj_qt) or _extract_qt_trade_date(bj_qt) == trade_date) else 0.0
+    cur_qt_hhmm, cur_qt_sec = _extract_qt_hms(sh_qt) if same_sh else ("", 0)
+
+    return _build_turnover(
+        sh_times=sh_times,
+        sh_t=sh_t,
+        sz_times=sz_times,
+        sz_t=sz_t,
+        yest_times=yest_times,
+        yest_cum=yest_cum,
+        hist_ratios=hist_ratios,
+        sh_rt=sh_rt,
+        sz_rt=sz_rt,
+        bj_rt=bj_rt,
+        cur_qt_hhmm=cur_qt_hhmm,
+        cur_qt_sec=cur_qt_sec,
+        trade_date=trade_date,
     )
-    prefer_minute = bool(cached_yest)
+
+
+def fetch_market_turnover() -> MarketTurnover:
+    """获取沪深两市（上证+深证）今日 vs 昨日累计成交额双曲线、较昨日同期增减与近4日节奏预测全天成交额"""
+    pool = _get_pool()
+    today_yyyymmdd = datetime.now().strftime("%Y%m%d")
+    cached_yest, cached_yest_times, cached_hist_ratios = _get_cached_turnover_refs(today_yyyymmdd)
+    prefer_minute = bool(cached_yest and cached_hist_ratios)
 
     try:
         f_sh = pool.submit(_fetch_index_turnover_payload, "sh000001", prefer_minute)
@@ -1096,24 +1552,16 @@ def fetch_market_turnover() -> MarketTurnover:
         except Exception:
             qt_map = {}
 
-        sh_t, sh_y = _parse_day_amounts(sh_payload, "sh000001") if sh_is_day else (_parse_minute_amounts(sh_payload, "sh000001"), [])
-        sz_t, sz_y = _parse_day_amounts(sz_payload, "sz399001") if sz_is_day else (_parse_minute_amounts(sz_payload, "sz399001"), [])
-
-        if sh_y and sz_y:
-            ny = min(len(sh_y), len(sz_y))
-            yest_cum = [sh_y[i] + sz_y[i] for i in range(ny)]
-            _YEST_TURNOVER_CACHE["date"] = today_str
-            _YEST_TURNOVER_CACHE["yest_cum"] = yest_cum
-        else:
-            yest_cum = cached_yest
-
-        return _build_turnover(
-            sh_t=sh_t,
-            sz_t=sz_t,
-            yest_cum=yest_cum,
-            sh_rt=_extract_qt_amount_yuan(qt_map.get("sh000001")),
-            sz_rt=_extract_qt_amount_yuan(qt_map.get("sz399001")),
-            bj_rt=_extract_qt_amount_yuan(qt_map.get("bj899050")),
+        return _assemble_turnover_from_payloads(
+            sh_payload,
+            sh_is_day,
+            sz_payload,
+            sz_is_day,
+            qt_map,
+            today_yyyymmdd,
+            cached_yest,
+            cached_yest_times,
+            cached_hist_ratios,
         )
     except Exception as exc:
         return MarketTurnover(error=str(exc))
@@ -1129,15 +1577,16 @@ def fetch_dashboard_data(
     """
     统一并发刷新入口：
     - 全量模式（首次启动 / 每分钟跨分 / 手动刷新）：并发拉取所有标的分时 + 两市成交额，且自动复用 sh000001 请求，避免重复抓取；
-    - 轻量快照模式（5 秒高频心跳）：一次批量请求 qt.gtimg.cn 更新所有标的现价/涨跌幅与两市实时成交额，流量降低 80%+。
+    - 轻量快照模式（5 秒高频心跳）：一次批量请求 qt.gtimg.cn 更新所有标的（含美股）现价/涨跌幅与两市实时成交额，自动检测跨日清零。
     """
     pool = _get_pool()
     cached_quotes = cached_quotes or {}
+    today_yyyymmdd = datetime.now().strftime("%Y%m%d")
 
     if not full_trend_refresh:
         # 轻量快照模式：单次批量 qt.gtimg.cn + 仅对同花顺板块或无缓存标的走分时
         qt_tcodes: list[str] = []
-        secid_to_tcode: dict[str, str] = {}
+        secid_to_qt_key: dict[str, str] = {}
         fallback_items: list[dict] = []
 
         for item in stock_items:
@@ -1151,8 +1600,9 @@ def fetch_dashboard_data(
                 and tcode
                 and not secid.startswith(("ths.", "ths_gn."))
             ):
-                secid_to_tcode[secid] = tcode
-                qt_tcodes.append(tcode)
+                qt_key = _tcode_for_qt(tcode)
+                secid_to_qt_key[secid] = qt_key
+                qt_tcodes.append(qt_key)
             else:
                 fallback_items.append(item)
 
@@ -1191,15 +1641,29 @@ def fetch_dashboard_data(
 
         now_hms = datetime.now().strftime("%H:%M:%S")
         results: dict[str, StockQuote] = {}
+        rollover_futs: dict = {}
 
         for item in stock_items:
             secid = item["secid"]
-            tcode = secid_to_tcode.get(secid)
-            if not tcode:
+            qt_key = secid_to_qt_key.get(secid)
+            if not qt_key:
                 continue
             prev = cached_quotes[secid]
-            parts = qt_map.get(tcode)
+            parts = qt_map.get(qt_key)
             if parts and len(parts) > 4:
+                qt_date = _extract_qt_trade_date(parts)
+                # 跨日检测：若实时快照已进入新交易日，立即放弃旧缓存改走全量分时，防止昨日高点/成交额带入今天
+                if qt_date and prev.trade_date and qt_date != prev.trade_date:
+                    rollover_futs[
+                        pool.submit(
+                            fetch_stock_trend,
+                            secid,
+                            item.get("name", ""),
+                            item.get("code", ""),
+                            item.get("market", ""),
+                        )
+                    ] = secid
+                    continue
                 try:
                     price = float(parts[3]) if parts[3] else prev.price
                     pre_close = float(parts[4]) if parts[4] else prev.pre_close
@@ -1210,14 +1674,28 @@ def fetch_dashboard_data(
                         if new_trends:
                             new_trends[-1] = price
                         total_amt = prev.total_amount
-                        if not tcode.startswith("us"):
-                            qt_amt = _extract_qt_amount_yuan(parts)
+                        if not qt_key.startswith("us"):
+                            qt_amt = _extract_qt_amount_yuan(parts, tcode=qt_key)
                             if qt_amt > 0:
-                                total_amt = max(total_amt, qt_amt)
+                                total_amt = qt_amt
                         total_vol = prev.total_volume
                         if len(parts) > 36 and parts[36]:
                             try:
-                                total_vol = max(total_vol, float(parts[36]))
+                                v_val = float(parts[36])
+                                if v_val > 0:
+                                    total_vol = v_val
+                            except ValueError:
+                                pass
+                        high_v = max(prev.high, price) if prev.high > 0 else price
+                        low_v = min(prev.low, price) if prev.low > 0 else price
+                        if len(parts) > 34:
+                            try:
+                                qh = float(parts[33]) if parts[33] else 0.0
+                                ql = float(parts[34]) if parts[34] else 0.0
+                                if qh > 0:
+                                    high_v = max(qh, price)
+                                if ql > 0:
+                                    low_v = min(ql, price)
                             except ValueError:
                                 pass
                         results[secid] = replace(
@@ -1228,10 +1706,11 @@ def fetch_dashboard_data(
                             change=change,
                             change_pct=change_pct,
                             trends=new_trends,
-                            high=max(prev.high, price) if prev.high > 0 else price,
-                            low=min(prev.low, price) if prev.low > 0 else price,
+                            high=high_v,
+                            low=low_v,
                             total_volume=total_vol,
                             total_amount=total_amt,
+                            trade_date=qt_date or prev.trade_date,
                             updated_at=now_hms,
                         )
                         continue
@@ -1239,45 +1718,58 @@ def fetch_dashboard_data(
                     pass
             results[secid] = prev
 
-        for fut, secid in fb_futs.items():
-            try:
-                results[secid] = fut.result()
-            except Exception as exc:
-                results[secid] = StockQuote(
-                    secid=secid,
-                    code=secid,
-                    name=secid,
-                    market=infer_market_tag(secid),
-                    error=str(exc),
-                )
+        for fut_map in (fb_futs, rollover_futs):
+            for fut, secid in fut_map.items():
+                try:
+                    results[secid] = fut.result()
+                except Exception as exc:
+                    results[secid] = StockQuote(
+                        secid=secid,
+                        code=secid,
+                        name=secid,
+                        market=infer_market_tag(secid),
+                        error=str(exc),
+                    )
 
         turnover_res: MarketTurnover | None = None
         if fetch_turnover:
-            if need_turnover_fast and cached_turnover is not None:
-                sh_rt = _extract_qt_amount_yuan(qt_map.get("sh000001"))
-                sz_rt = _extract_qt_amount_yuan(qt_map.get("sz399001"))
-                bj_rt = _extract_qt_amount_yuan(qt_map.get("bj899050"))
-                sh_amt = max(cached_turnover.sh_amount, sh_rt)
-                sz_amt = max(cached_turnover.sz_amount, sz_rt)
+            sh_qt = qt_map.get("sh000001")
+            sh_qt_date = _extract_qt_trade_date(sh_qt)
+            turnover_rolled_over = (
+                need_turnover_fast
+                and cached_turnover is not None
+                and bool(sh_qt_date)
+                and bool(cached_turnover.trade_date)
+                and sh_qt_date != cached_turnover.trade_date
+            )
+            if turnover_rolled_over:
+                turnover_res = fetch_market_turnover()
+            elif need_turnover_fast and cached_turnover is not None:
+                sh_rt = _extract_qt_amount_yuan(sh_qt, "sh000001")
+                sz_rt = _extract_qt_amount_yuan(qt_map.get("sz399001"), "sz399001")
+                bj_rt = _extract_qt_amount_yuan(qt_map.get("bj899050"), "bj899050")
+                sh_amt = max(cached_turnover.sh_amount, sh_rt) if sh_rt > 0 else cached_turnover.sh_amount
+                sz_amt = max(cached_turnover.sz_amount, sz_rt) if sz_rt > 0 else cached_turnover.sz_amount
                 today_cum = list(cached_turnover.today_cum)
                 today_total = max(cached_turnover.today_total, sh_amt + sz_amt)
                 if today_cum and today_total > today_cum[-1]:
                     today_cum[-1] = today_total
-                yest_same = cached_turnover.yest_same_time
-                yest_full = cached_turnover.yest_full
-                diff_same = (today_total - yest_same) if (today_total > 0 and yest_same > 0) else 0.0
-                if yest_same > 0 and yest_full > 0:
-                    pred_full = yest_full * (today_total / yest_same)
-                    pred_diff = pred_full - yest_full
-                    pred_pct = (pred_diff / yest_full) * 100.0
-                else:
-                    pred_full = today_total
-                    pred_diff = 0.0
-                    pred_pct = 0.0
+                cur_qt_hhmm, cur_qt_sec = _extract_qt_hms(sh_qt)
+                cur_time = cur_qt_hhmm or (cached_turnover.today_times[-1] if cached_turnover.today_times else "")
+                yest_same, diff_same, pred_full, pred_diff, pred_pct = _calc_turnover_prediction(
+                    today_total=today_total,
+                    cur_time=cur_time,
+                    cur_sec=cur_qt_sec,
+                    n_today=len(today_cum),
+                    yest_cum=cached_turnover.yest_cum,
+                    yest_times=cached_turnover.yest_times,
+                    hist_ratios=cached_turnover.hist_ratios,
+                )
                 turnover_res = replace(
                     cached_turnover,
                     today_cum=today_cum,
                     today_total=today_total,
+                    yest_same_time=yest_same,
                     diff_same_time=diff_same,
                     pred_full=pred_full,
                     pred_diff=pred_diff,
@@ -1297,13 +1789,8 @@ def fetch_dashboard_data(
 
     # ---- 全量刷新模式：所有标的与两市成交额并发执行，且复用 sh000001 请求 ----
     has_sse = any(item["secid"] == SSE_SECID for item in stock_items)
-    today_str = datetime.now().strftime("%Y-%m-%d")
-    cached_yest: list[float] = (
-        _YEST_TURNOVER_CACHE["yest_cum"]  # type: ignore[assignment]
-        if _YEST_TURNOVER_CACHE.get("date") == today_str and _YEST_TURNOVER_CACHE.get("yest_cum")
-        else []
-    )
-    need_yest_days = fetch_turnover and not cached_yest
+    cached_yest, cached_yest_times, cached_hist_ratios = _get_cached_turnover_refs(today_yyyymmdd)
+    need_yest_days = fetch_turnover and not (cached_yest and cached_hist_ratios)
 
     f_sh_shared = None
     f_sz_turnover = None
@@ -1356,31 +1843,16 @@ def fetch_dashboard_data(
             except Exception:
                 qt_map = {}
 
-            sh_t, sh_y = (
-                _parse_day_amounts(sh_payload, "sh000001")
-                if sh_is_day
-                else (_parse_minute_amounts(sh_payload, "sh000001"), [])
-            )
-            sz_t, sz_y = (
-                _parse_day_amounts(sz_payload, "sz399001")
-                if sz_is_day
-                else (_parse_minute_amounts(sz_payload, "sz399001"), [])
-            )
-            if sh_y and sz_y:
-                ny = min(len(sh_y), len(sz_y))
-                yest_cum = [sh_y[i] + sz_y[i] for i in range(ny)]
-                _YEST_TURNOVER_CACHE["date"] = today_str
-                _YEST_TURNOVER_CACHE["yest_cum"] = yest_cum
-            else:
-                yest_cum = cached_yest
-
-            turnover_out = _build_turnover(
-                sh_t=sh_t,
-                sz_t=sz_t,
-                yest_cum=yest_cum,
-                sh_rt=_extract_qt_amount_yuan(qt_map.get("sh000001")),
-                sz_rt=_extract_qt_amount_yuan(qt_map.get("sz399001")),
-                bj_rt=_extract_qt_amount_yuan(qt_map.get("bj899050")),
+            turnover_out = _assemble_turnover_from_payloads(
+                sh_payload,
+                sh_is_day,
+                sz_payload,
+                sz_is_day,
+                qt_map,
+                today_yyyymmdd,
+                cached_yest,
+                cached_yest_times,
+                cached_hist_ratios,
             )
         except Exception as exc:
             turnover_out = MarketTurnover(error=str(exc))

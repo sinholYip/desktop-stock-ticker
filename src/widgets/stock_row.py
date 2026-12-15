@@ -11,7 +11,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from market_api import StockQuote, format_amount, format_volume
+from market_api import StockQuote, format_amount, format_volume, is_index_secid
 from widgets.sparkline import SparklineWidget
 
 
@@ -33,6 +33,7 @@ class StockRowWidget(QWidget):
     move_down_requested = Signal(str)
     pin_top_requested = Signal(str)
     remove_requested = Signal(str)
+    move_to_group_requested = Signal(str, str)  # (secid, target_group_id)
     drag_started = Signal(str)
     drag_moved = Signal(str, int)
     drag_finished = Signal(str)
@@ -47,6 +48,9 @@ class StockRowWidget(QWidget):
         red_up: bool = True,
         full_day_scale: bool = True,
         stealth_dimmed: bool = False,
+        show_vwap: bool = True,
+        soft_amplitude_scale: bool = False,
+        groups_provider=None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -58,6 +62,9 @@ class StockRowWidget(QWidget):
         self._red_up = red_up
         self._full_day_scale = full_day_scale
         self._stealth_dimmed = stealth_dimmed
+        self._show_vwap = show_vwap
+        self._soft_amplitude_scale = soft_amplitude_scale
+        self._groups_provider = groups_provider
         self._last_quote: StockQuote | None = None
         self._max_name_chars = 4
         self._row_height = 25
@@ -75,7 +82,14 @@ class StockRowWidget(QWidget):
         self.customContextMenuRequested.connect(self._show_context_menu)
 
         self._build_ui()
-        self.apply_mode(minimal_mode, red_up, full_day_scale, stealth_dimmed)
+        self.apply_mode(
+            minimal_mode,
+            red_up,
+            full_day_scale,
+            stealth_dimmed,
+            show_vwap=show_vwap,
+            soft_amplitude_scale=soft_amplitude_scale,
+        )
 
     def _build_ui(self) -> None:
         self._row_layout = QHBoxLayout(self)
@@ -187,6 +201,7 @@ class StockRowWidget(QWidget):
         self._is_dragging = active
         self._apply_row_stylesheet(dragging=active)
         if active:
+            self.sparkline.clear_hover()
             self.btn_delete.hide()
             self.setCursor(Qt.ClosedHandCursor)
             self.raise_()
@@ -366,6 +381,8 @@ class StockRowWidget(QWidget):
         if quote.code:
             self._code = quote.code
 
+        dec = 3 if (quote.decimal >= 3 and quote.price < 10) else 2
+        soft_floor = 0.008 if is_index_secid(self.secid, self._market, self._code) else 0.015
         self.sparkline.set_data(
             prices=quote.trends,
             pre_close=quote.pre_close,
@@ -374,6 +391,12 @@ class StockRowWidget(QWidget):
             full_day_scale=self._full_day_scale,
             volumes=quote.volumes,
             stealth_dimmed=self._stealth_dimmed,
+            avg_prices=quote.avg_prices,
+            show_vwap=self._show_vwap,
+            soft_amplitude_scale=self._soft_amplitude_scale,
+            soft_floor_pct=soft_floor,
+            times=quote.times,
+            decimal=dec,
         )
         self._refresh_quote_labels()
 
@@ -383,7 +406,9 @@ class StockRowWidget(QWidget):
         if not q or q.price <= 0:
             self.pct_label.setText("--")
             self.price_label.setText("--")
-            self.setToolTip(f"{self._name} ({self._code})\n等待行情数据…")
+            wait_tip = f"{self._name} ({self._code})\n等待行情数据…"
+            self.left_box.setToolTip(wait_tip)
+            self.quote_box.setToolTip(wait_tip)
             return
 
         dec = 3 if (q.decimal >= 3 and q.price < 10) else 2
@@ -397,10 +422,13 @@ class StockRowWidget(QWidget):
 
         self.price_label.setText(f"{q.price:.{dec}f}")
 
+        avg_line = ""
+        if q.avg_prices and q.avg_prices[-1] > 0:
+            avg_line = f"   均价：{q.avg_prices[-1]:.{dec}f}"
         tip_lines = [
             f"{q.name} ({q.code}) [{q.market}]",
             f"现价：{q.price:.{dec}f}   涨跌：{sign}{q.change:.{dec}f} ({sign}{q.change_pct:.2f}%)",
-            f"昨收：{q.pre_close:.{dec}f}",
+            f"昨收：{q.pre_close:.{dec}f}{avg_line}",
         ]
         if q.high > 0 and q.low > 0:
             tip_lines.append(f"最高：{q.high:.{dec}f}   最低：{q.low:.{dec}f}")
@@ -410,7 +438,10 @@ class StockRowWidget(QWidget):
             tip_lines.append(f"成交额：{amt_txt}   成交量：{vol_txt}")
         if q.last_time:
             tip_lines.append(f"分时：{q.last_time}")
-        self.setToolTip("\n".join(tip_lines))
+        summary_tip = "\n".join(tip_lines)
+        # 静态摘要放左/右信息区，中间走势图留给零延迟十字查价微标，互不遮挡
+        self.left_box.setToolTip(summary_tip)
+        self.quote_box.setToolTip(summary_tip)
 
     def apply_mode(
         self,
@@ -418,11 +449,17 @@ class StockRowWidget(QWidget):
         red_up: bool,
         full_day_scale: bool,
         stealth_dimmed: bool = False,
+        show_vwap: bool | None = None,
+        soft_amplitude_scale: bool | None = None,
     ) -> None:
         self._minimal_mode = minimal_mode
         self._red_up = red_up
         self._full_day_scale = full_day_scale
         self._stealth_dimmed = stealth_dimmed
+        if show_vwap is not None:
+            self._show_vwap = show_vwap
+        if soft_amplitude_scale is not None:
+            self._soft_amplitude_scale = soft_amplitude_scale
         self.quote_box.setVisible(not minimal_mode)
         self._apply_row_stylesheet(dragging=self._is_dragging)
         self._apply_badge_style()
@@ -430,6 +467,8 @@ class StockRowWidget(QWidget):
             red_up=red_up,
             full_day_scale=full_day_scale,
             stealth_dimmed=stealth_dimmed,
+            show_vwap=self._show_vwap,
+            soft_amplitude_scale=self._soft_amplitude_scale,
         )
         self._refresh_quote_labels()
 
@@ -453,6 +492,11 @@ class StockRowWidget(QWidget):
             QMenu::item:selected {
                 background-color: #242428;
             }
+            QMenu::separator {
+                height: 1px;
+                background: rgba(255, 255, 255, 0.08);
+                margin: 4px 8px;
+            }
             """
         )
 
@@ -469,6 +513,20 @@ class StockRowWidget(QWidget):
         menu.addAction(act_pin)
         menu.addAction(act_up)
         menu.addAction(act_down)
+
+        if callable(self._groups_provider):
+            other_groups = self._groups_provider()
+            if other_groups:
+                mv_menu = QMenu("移动到分组", menu)
+                mv_menu.setStyleSheet(menu.styleSheet())
+                for gid, gname in other_groups:
+                    act_mv = QAction(gname, mv_menu)
+                    act_mv.triggered.connect(
+                        lambda checked=False, target_gid=gid: self.move_to_group_requested.emit(self.secid, target_gid)
+                    )
+                    mv_menu.addAction(act_mv)
+                menu.addMenu(mv_menu)
+
         menu.addSeparator()
         menu.addAction(act_remove)
         menu.exec(self.mapToGlobal(pos))

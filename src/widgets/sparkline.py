@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from PySide6.QtCore import QPointF, QRectF, Qt
+from PySide6.QtCore import QPoint, QPointF, QRectF, Qt
 from PySide6.QtGui import (
     QColor,
     QLinearGradient,
@@ -9,7 +9,74 @@ from PySide6.QtGui import (
     QPen,
     QPixmap,
 )
-from PySide6.QtWidgets import QSizePolicy, QWidget
+from PySide6.QtWidgets import QApplication, QLabel, QSizePolicy, QVBoxLayout, QWidget
+
+
+class _CrosshairHud(QWidget):
+    """全局复用的极简十字查价悬浮微标（无焦点、鼠标穿透、零延迟跟随）"""
+
+    _instance: "_CrosshairHud | None" = None
+
+    @classmethod
+    def get(cls) -> "_CrosshairHud":
+        if cls._instance is None:
+            cls._instance = cls()
+        return cls._instance
+
+    @classmethod
+    def hide_global(cls) -> None:
+        if cls._instance is not None and cls._instance.isVisible():
+            cls._instance.hide()
+
+    def __init__(self) -> None:
+        super().__init__(None)
+        self.setWindowFlags(
+            Qt.ToolTip | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint
+        )
+        self.setAttribute(Qt.WA_ShowWithoutActivating, True)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        self._label = QLabel("", self)
+        self._label.setTextFormat(Qt.RichText)
+        self._label.setStyleSheet(
+            """
+            QLabel {
+                background-color: rgba(14, 14, 18, 242);
+                color: #F2F2F5;
+                border: 1px solid rgba(255, 255, 255, 0.16);
+                border-radius: 6px;
+                padding: 2px 7px;
+                font-family: 'Consolas', 'Microsoft YaHei UI';
+                font-size: 11px;
+            }
+            """
+        )
+        lay.addWidget(self._label)
+
+    def show_at(self, html: str, anchor_global: QPoint, row_height: int) -> None:
+        self._label.setText(html)
+        self._label.adjustSize()
+        self.adjustSize()
+        w, h = self.width(), self.height()
+
+        screen = QApplication.screenAt(anchor_global) or QApplication.primaryScreen()
+        if screen is not None:
+            avail = screen.availableGeometry()
+            x = max(avail.left() + 4, min(anchor_global.x() - w // 2, avail.right() - w - 4))
+            y = anchor_global.y() - h - 5
+            if y < avail.top() + 4:
+                y = anchor_global.y() + row_height + 5
+        else:
+            x = anchor_global.x() - w // 2
+            y = anchor_global.y() - h - 5
+
+        self.move(x, y)
+        if not self.isVisible():
+            self.show()
+        self.raise_()
 
 
 def _snap_px(val: float, dpr: float) -> float:
@@ -72,6 +139,8 @@ class SparklineWidget(QWidget):
     COLOR_RED = QColor("#FF5263")
     COLOR_GREEN = QColor("#00D296")
     COLOR_FLAT = QColor("#8B949E")
+    COLOR_VWAP = QColor("#FBBF24")
+    COLOR_VWAP_STEALTH = QColor("#CBD5E1")
     COLOR_TURNOVER_TODAY = QColor("#F8FAFC")
     COLOR_TURNOVER_YEST = QColor("#9CA3AF")
     COLOR_TURNOVER_PRED = QColor("#D4D4D8")
@@ -86,14 +155,22 @@ class SparklineWidget(QWidget):
         super().__init__(parent)
         self._series_mode = series_mode  # "price" | "turnover"
         self._prices: list[float] = []
+        self._times: list[str] = []
+        self._avg_prices: list[float] = []  # 分时均价线（VWAP）
         self._compare_series: list[float] = []  # 昨日全天累计成交额曲线
         self._pred_value: float = 0.0  # 预测全天成交额水平线
         self._volumes: list[float] = []
         self._pre_close: float = 0.0
+        self._decimal: int = 2
         self._trends_total: int = 241
         self._red_up: bool = True
         self._full_day_scale: bool = True
         self._stealth_dimmed: bool = False
+        self._show_vwap: bool = True
+        self._soft_amplitude_scale: bool = False
+        self._soft_floor_pct: float = 0.015
+        self._hover_idx: int = -1
+        self._plot_geom: tuple[float, float, float, float, float, float, int] | None = None
         self._cache_pixmap: QPixmap | None = None
         self._cache_key: tuple[int, int, float] | None = None
 
@@ -101,6 +178,7 @@ class SparklineWidget(QWidget):
         self.setMinimumWidth(48)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.setAttribute(Qt.WA_TranslucentBackground)
+        self.setMouseTracking(True)
 
     def set_data(
         self,
@@ -113,16 +191,34 @@ class SparklineWidget(QWidget):
         stealth_dimmed: bool = False,
         compare_series: list[float] | None = None,
         pred_value: float = 0.0,
+        avg_prices: list[float] | None = None,
+        show_vwap: bool | None = None,
+        soft_amplitude_scale: bool | None = None,
+        soft_floor_pct: float | None = None,
+        times: list[str] | None = None,
+        decimal: int | None = None,
     ) -> None:
         self._prices = prices
+        self._times = times or []
+        self._avg_prices = avg_prices or []
         self._compare_series = compare_series or []
         self._pred_value = pred_value
         self._volumes = volumes or []
         self._pre_close = pre_close
+        if decimal is not None:
+            self._decimal = decimal
         self._trends_total = max(trends_total, len(prices), len(self._compare_series), 2)
         self._red_up = red_up
         self._full_day_scale = full_day_scale
         self._stealth_dimmed = stealth_dimmed
+        if show_vwap is not None:
+            self._show_vwap = show_vwap
+        if soft_amplitude_scale is not None:
+            self._soft_amplitude_scale = soft_amplitude_scale
+        if soft_floor_pct is not None:
+            self._soft_floor_pct = soft_floor_pct
+        if self._hover_idx >= len(prices):
+            self._hover_idx = -1
         self._cache_pixmap = None
         self.update()
 
@@ -131,16 +227,24 @@ class SparklineWidget(QWidget):
         red_up: bool,
         full_day_scale: bool,
         stealth_dimmed: bool = False,
+        show_vwap: bool | None = None,
+        soft_amplitude_scale: bool | None = None,
     ) -> None:
+        next_vwap = self._show_vwap if show_vwap is None else show_vwap
+        next_soft = self._soft_amplitude_scale if soft_amplitude_scale is None else soft_amplitude_scale
         if (
             self._red_up == red_up
             and self._full_day_scale == full_day_scale
             and self._stealth_dimmed == stealth_dimmed
+            and self._show_vwap == next_vwap
+            and self._soft_amplitude_scale == next_soft
         ):
             return
         self._red_up = red_up
         self._full_day_scale = full_day_scale
         self._stealth_dimmed = stealth_dimmed
+        self._show_vwap = next_vwap
+        self._soft_amplitude_scale = next_soft
         self._cache_pixmap = None
         self.update()
 
@@ -194,7 +298,120 @@ class SparklineWidget(QWidget):
 
         painter = QPainter(self)
         painter.drawPixmap(0, 0, self._cache_pixmap)
+        if self._hover_idx >= 0 and self._plot_geom is not None and self._prices:
+            self._paint_crosshair(painter, dpr)
         painter.end()
+
+    def _paint_crosshair(self, painter: QPainter, dpr: float) -> None:
+        assert self._plot_geom is not None
+        pad_x, pad_y, w, h, low_v, span, denom = self._plot_geom
+        idx = min(max(0, self._hover_idx), len(self._prices) - 1)
+        val = self._prices[idx]
+        hx = pad_x + (idx / max(denom, 1)) * w
+        ratio = max(0.0, min(1.0, (val - low_v) / max(span, 1e-6)))
+        hy = pad_y + h * (1.0 - ratio)
+
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        hairline = max(0.75, 1.0 / dpr)
+        sx = _snap_px(hx, dpr)
+
+        v_pen = QPen(QColor(255, 255, 255, 130), hairline)
+        v_pen.setDashPattern([2.0, 2.0])
+        painter.setPen(v_pen)
+        painter.drawLine(QPointF(sx, pad_y), QPointF(sx, pad_y + h))
+
+        dot_c = self._trend_color()
+        painter.setPen(QPen(QColor("#FFFFFF"), 1.0))
+        painter.setBrush(dot_c)
+        r = 2.4
+        painter.drawEllipse(QRectF(hx - r, hy - r, r * 2.0, r * 2.0))
+
+    @staticmethod
+    def _fmt_turnover_short(val: float) -> str:
+        if val >= 1e12:
+            return f"{val / 1e12:.2f}万亿"
+        if val >= 1e8:
+            return f"{val / 1e8:.0f}亿"
+        return f"{val / 1e4:.0f}万"
+
+    def _update_crosshair_hud(self, idx: int) -> None:
+        if not self._prices or idx < 0 or idx >= len(self._prices) or self._plot_geom is None:
+            _CrosshairHud.hide_global()
+            return
+        pad_x, _pad_y, w, _h, _low_v, _span, denom = self._plot_geom
+        hx = pad_x + (idx / max(denom, 1)) * w
+        anchor = self.mapToGlobal(QPoint(int(round(hx)), 0))
+        t_txt = self._times[idx] if idx < len(self._times) else ""
+
+        if self._series_mode == "turnover":
+            cur_v = self._prices[idx]
+            cur_txt = self._fmt_turnover_short(cur_v)
+            diff_html = ""
+            if idx < len(self._compare_series) and self._compare_series[idx] > 0:
+                diff_yi = (cur_v - self._compare_series[idx]) / 1e8
+                sign = "+" if diff_yi > 0 else ""
+                if diff_yi > 0:
+                    dc = "#FB7185" if self._red_up else "#34D399"
+                elif diff_yi < 0:
+                    dc = "#34D399" if self._red_up else "#FB7185"
+                else:
+                    dc = "#A1A1A6"
+                diff_html = f'&nbsp;<span style="color:{dc};font-weight:600">{sign}{diff_yi:.0f}亿</span>'
+            time_html = f'<span style="color:#9A9AA4">{t_txt}</span>&nbsp;&nbsp;' if t_txt else ""
+            html = f'{time_html}<span style="color:#F5F5F7;font-weight:700">今{cur_txt}</span>{diff_html}'
+        else:
+            p = self._prices[idx]
+            pre = self._pre_close if self._pre_close > 0 else self._prices[0]
+            pct = ((p - pre) / pre * 100.0) if pre > 0 else 0.0
+            sign = "+" if pct > 0 else ""
+            if abs(pct) < 1e-6:
+                pc = "#A1A1A6"
+            elif pct > 0:
+                pc = "#FF5263" if self._red_up else "#00D296"
+            else:
+                pc = "#00D296" if self._red_up else "#FF5263"
+            dec = 3 if (self._decimal >= 3 and p < 10) else 2
+            time_html = f'<span style="color:#9A9AA4">{t_txt}</span>&nbsp;&nbsp;' if t_txt else ""
+            html = (
+                f'{time_html}'
+                f'<span style="color:#F5F5F7;font-weight:700">{p:.{dec}f}</span>&nbsp;&nbsp;'
+                f'<span style="color:{pc};font-weight:700">{sign}{pct:.2f}%</span>'
+            )
+
+        _CrosshairHud.get().show_at(html, anchor, self.height())
+
+    def clear_hover(self) -> None:
+        if self._hover_idx != -1:
+            self._hover_idx = -1
+            self.update()
+        _CrosshairHud.hide_global()
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        if not event.buttons() and self._prices and self._plot_geom is not None:
+            pad_x, _pad_y, w, _h, _low_v, _span, denom = self._plot_geom
+            mx = event.position().x()
+            if w > 1.0:
+                frac = max(0.0, min(1.0, (mx - pad_x) / w))
+                idx = min(len(self._prices) - 1, max(0, int(round(frac * max(denom, 1)))))
+                if idx != self._hover_idx:
+                    self._hover_idx = idx
+                    self.update()
+                self._update_crosshair_hud(idx)
+        elif event.buttons():
+            self.clear_hover()
+        super().mouseMoveEvent(event)
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        self.clear_hover()
+        super().mousePressEvent(event)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        self.clear_hover()
+        super().leaveEvent(event)
+
+    def hideEvent(self, event) -> None:  # noqa: N802
+        self.clear_hover()
+        super().hideEvent(event)
 
     def _paint_turnover(
         self,
@@ -261,6 +478,7 @@ class SparklineWidget(QWidget):
         if today:
             today_c = QColor(self.COLOR_STEALTH_UP if self._stealth_dimmed else self.COLOR_TURNOVER_TODAY)
             denom = total_slots if self._full_day_scale else max(len(today) - 1, 1)
+            self._plot_geom = (pad_x, pad_y, w, h, 0.0, max_v, denom)
             pts = [
                 QPointF(pad_x + (idx / max(denom, 1)) * w, map_y(val))
                 for idx, val in enumerate(today)
@@ -319,22 +537,34 @@ class SparklineWidget(QWidget):
         dpr: float,
     ) -> None:
         pre_close = self._pre_close if self._pre_close > 0 else self._prices[0]
+        has_vwap = self._show_vwap and len(self._avg_prices) == len(self._prices) and len(self._avg_prices) >= 2
         all_vals = list(self._prices) + [pre_close]
+        if has_vwap:
+            all_vals.extend(v for v in self._avg_prices if v > 0)
         min_v = min(all_vals)
         max_v = max(all_vals)
 
         max_dev = max(abs(max_v - pre_close), abs(pre_close - min_v))
-        min_dev = pre_close * 0.003 if pre_close > 0 else 0.01
-        if max_dev < min_dev:
-            low_v = pre_close - min_dev
-            high_v = pre_close + min_dev
+        if self._soft_amplitude_scale and pre_close > 0:
+            # 固定对称软刻度模式：以昨收为中轴，按幅度比例呈现强弱
+            floor_dev = pre_close * self._soft_floor_pct
+            half_span = max(max_dev * 1.12, floor_dev)
+            low_v = pre_close - half_span
+            high_v = pre_close + half_span
         else:
-            margin = (max_v - min_v) * 0.10
-            low_v = min_v - margin
-            high_v = max_v + margin
+            # 默认高清晰自适应模式：充分利用纵向空间，±0.2% 也能清晰看清每次波峰波谷与均线交叉
+            min_dev = pre_close * 0.0015 if pre_close > 0 else 0.01
+            if max_dev < min_dev:
+                low_v = pre_close - min_dev
+                high_v = pre_close + min_dev
+            else:
+                margin = (max_v - min_v) * 0.08
+                low_v = min_v - margin
+                high_v = max_v + margin
 
         span = max(high_v - low_v, 1e-6)
         hairline = max(0.75, 1.0 / dpr)
+        abs_pct = abs(self._prices[-1] - pre_close) / pre_close if pre_close > 0 else 0.0
 
         def map_y(val: float) -> float:
             ratio = (val - low_v) / span
@@ -349,6 +579,7 @@ class SparklineWidget(QWidget):
 
         n = len(self._prices)
         denom = max(self._trends_total - 1, n - 1, 1) if self._full_day_scale else max(n - 1, 1)
+        self._plot_geom = (pad_x, pad_y, w, h, low_v, span, denom)
 
         raw_points: list[QPointF] = []
         if n == 1:
@@ -398,13 +629,21 @@ class SparklineWidget(QWidget):
         fill_path.lineTo(QPointF(points[0].x(), bottom_y))
         fill_path.closeSubpath()
 
-        # 4. 通透克制的渐变填充（突出主体折线对比度）
+        # 4. 通透克制的渐变填充（随涨跌幅强弱微调饱和层次，不压平波动也能感知强弱）
         top_y = min(pt.y() for pt in points)
         gradient = QLinearGradient(0, top_y, 0, bottom_y)
+        top_alpha = 36
+        if not self._stealth_dimmed:
+            if abs_pct >= 0.05:
+                top_alpha = 56
+            elif abs_pct >= 0.02:
+                top_alpha = 46
+            elif abs_pct < 0.005:
+                top_alpha = 26
         top_color = QColor(color)
-        top_color.setAlpha(36)
+        top_color.setAlpha(top_alpha)
         mid_color = QColor(color)
-        mid_color.setAlpha(10)
+        mid_color.setAlpha(max(8, top_alpha // 4))
         bottom_color = QColor(color)
         bottom_color.setAlpha(0)
         gradient.setColorAt(0.0, top_color)
@@ -414,6 +653,27 @@ class SparklineWidget(QWidget):
         painter.setPen(Qt.NoPen)
         painter.setBrush(gradient)
         painter.drawPath(fill_path)
+
+        # 4.5 分时均价线（VWAP）：极细克制的暖金/银灰均线，直观判断股价在均线上（强势）还是下（弱势）
+        if has_vwap:
+            vwap_raw = [
+                QPointF(pad_x + (idx / denom) * w, map_y(val))
+                for idx, val in enumerate(self._avg_prices)
+                if val > 0
+            ]
+            if len(vwap_raw) >= 2:
+                v_span = max(8.0, vwap_raw[-1].x() - vwap_raw[0].x())
+                vwap_pts = _downsample_minmax(vwap_raw, max(12, int(v_span / 1.8)))
+                vwap_path = QPainterPath()
+                vwap_path.moveTo(vwap_pts[0])
+                for pt in vwap_pts[1:]:
+                    vwap_path.lineTo(pt)
+                vwap_c = QColor(self.COLOR_VWAP_STEALTH if self._stealth_dimmed else self.COLOR_VWAP)
+                vwap_c.setAlpha(115 if self._stealth_dimmed else 212)
+                vwap_w = max(1.0, min(1.35, h * 0.044))
+                painter.setPen(QPen(vwap_c, vwap_w, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+                painter.setBrush(Qt.NoBrush)
+                painter.drawPath(vwap_path)
 
         # 5. 锐利高对比主折线（移除模糊粗光晕，精细线宽）
         stroke_w = max(1.05, min(1.55, h * 0.055))
@@ -425,8 +685,9 @@ class SparklineWidget(QWidget):
         # 6. 末端精致高光点
         last_pt = points[-1]
         dot_r = max(1.25, min(2.0, h * 0.072))
+        halo_alpha = 68 if (self._soft_amplitude_scale and not self._stealth_dimmed and abs_pct >= 0.03) else 46
         halo = QColor(color)
-        halo.setAlpha(46)
+        halo.setAlpha(halo_alpha)
         painter.setPen(Qt.NoPen)
         painter.setBrush(halo)
         painter.drawEllipse(QRectF(last_pt.x() - dot_r * 1.6, last_pt.y() - dot_r * 1.6, dot_r * 3.2, dot_r * 3.2))
