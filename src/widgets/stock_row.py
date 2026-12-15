@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from PySide6.QtCore import QPoint, Qt, Signal
+from PySide6.QtCore import QEvent, QPoint, Qt, Signal
 from PySide6.QtGui import QAction, QFont, QFontMetrics
 from PySide6.QtWidgets import (
     QHBoxLayout,
@@ -96,9 +96,10 @@ class StockRowWidget(QWidget):
         self._row_layout.setContentsMargins(6, 1, 6, 1)
         self._row_layout.setSpacing(5)
 
-        # 左侧：名称 + 极简市场微标
+        # 左侧：名称 + 极简市场微标（悬停左侧区时，微标原地切换为 × 删除按钮，零遮挡走势与价格）
         self.left_box = QWidget(self)
         self.left_box.setFixedWidth(68)
+        self.left_box.installEventFilter(self)
         left_layout = QHBoxLayout(self.left_box)
         left_layout.setContentsMargins(0, 0, 0, 0)
         left_layout.setSpacing(3)
@@ -144,33 +145,36 @@ class StockRowWidget(QWidget):
         self._row_layout.addWidget(self.sparkline, 1)
         self._row_layout.addWidget(self.quote_box)
 
-        # 悬浮快捷删除按钮（浮动在行右上角，不占布局宽度，悬停才显现）
-        self.btn_delete = QPushButton("×", self)
-        self.btn_delete.setFixedSize(16, 16)
+        # 原地替换左侧市场微标的快捷删除按钮（仅悬停左侧区显现，悬停按钮本身才亮红防误触）
+        self.btn_delete = QPushButton("×", self.left_box)
+        self.btn_delete.setFixedSize(15, 15)
         self.btn_delete.setCursor(Qt.PointingHandCursor)
         self.btn_delete.setToolTip(f"删除 {self._name}")
-        self.btn_delete.setStyleSheet(
-            """
-            QPushButton {
-                color: rgba(229, 229, 231, 0.72);
-                background-color: rgba(28, 28, 31, 235);
-                border: 1px solid #323236;
-                border-radius: 8px;
-                font-size: 11px;
-                font-weight: 700;
-                padding-bottom: 1px;
-            }
-            QPushButton:hover {
-                color: #FFFFFF;
-                background-color: #E53935;
-                border-color: #E53935;
-            }
-            """
-        )
+        self._apply_delete_btn_style(font_px=10)
         self.btn_delete.clicked.connect(lambda: self.remove_requested.emit(self.secid))
         self.btn_delete.hide()
 
         self._apply_row_stylesheet(dragging=False)
+
+    def _apply_delete_btn_style(self, font_px: int = 10) -> None:
+        self.btn_delete.setStyleSheet(
+            f"""
+            QPushButton {{
+                color: rgba(229, 229, 231, 0.78);
+                background-color: rgba(26, 26, 30, 245);
+                border: 1px solid rgba(255, 255, 255, 0.20);
+                border-radius: 4px;
+                font-size: {font_px}px;
+                font-weight: 700;
+                padding-bottom: 1px;
+            }}
+            QPushButton:hover {{
+                color: #FFFFFF;
+                background-color: #E53935;
+                border-color: #E53935;
+            }}
+            """
+        )
 
     def _apply_row_stylesheet(self, dragging: bool = False) -> None:
         if dragging:
@@ -249,10 +253,12 @@ class StockRowWidget(QWidget):
         self._row_layout.setContentsMargins(pad_x, pad_y, pad_x, pad_y)
         self._row_layout.setSpacing(spacing)
 
-        # 徽标与名称字号自适应
+        # 徽标、原地删除按钮与名称字号自适应
         badge_sz = max(13, min(20, int(15 * scale)))
         self.badge_label.setFixedSize(badge_sz, badge_sz)
+        self.btn_delete.setFixedSize(badge_sz, badge_sz)
         self._apply_badge_style(font_px=max(7, min(11, int(8 * scale))))
+        self._apply_delete_btn_style(font_px=max(9, min(13, int(10 * scale))))
 
         name_pt = max(6.8, min(11.5, 8.0 * scale))
         name_font = QFont("Microsoft YaHei UI")
@@ -302,21 +308,29 @@ class StockRowWidget(QWidget):
         self._position_delete_button()
 
     def _position_delete_button(self) -> None:
-        btn_sz = self.btn_delete.width()
-        x = max(2, self.width() - btn_sz - 4)
-        y = max(1, (self.height() - btn_sz) // 2)
-        self.btn_delete.move(x, y)
+        g = self.badge_label.geometry()
+        if g.width() > 0 and g.height() > 0:
+            self.btn_delete.move(g.topLeft())
+        else:
+            y = max(0, (self.left_box.height() - self.btn_delete.height()) // 2)
+            self.btn_delete.move(0, y)
         self.btn_delete.raise_()
+
+    def eventFilter(self, watched, event) -> bool:  # noqa: N802
+        if watched is self.left_box:
+            etype = event.type()
+            if etype == QEvent.Enter and not self._is_dragging:
+                self._position_delete_button()
+                self.btn_delete.show()
+            elif etype == QEvent.Leave:
+                self.btn_delete.hide()
+            elif etype == QEvent.Resize:
+                self._position_delete_button()
+        return super().eventFilter(watched, event)
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
         self._position_delete_button()
-
-    def enterEvent(self, event) -> None:  # noqa: N802
-        if not self._is_dragging:
-            self._position_delete_button()
-            self.btn_delete.show()
-        super().enterEvent(event)
 
     def leaveEvent(self, event) -> None:  # noqa: N802
         self.btn_delete.hide()
