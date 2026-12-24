@@ -175,13 +175,129 @@ def create_pin_icon(pinned: bool, muted: bool = False) -> QIcon:
     return icon
 
 
+_WIN32_USER32_READY = False
+
+
+def _get_user32():
+    """获取已配置 64 位安全 argtypes/restype 的 user32，防止 HWND_TOPMOST(-1) 等被截断导致 SetWindowPos 静默失败。"""
+    global _WIN32_USER32_READY
+    user32 = ctypes.windll.user32
+    if not _WIN32_USER32_READY and sys.platform == "win32":
+        from ctypes import wintypes
+
+        user32.SetWindowPos.argtypes = [
+            wintypes.HWND,
+            wintypes.HWND,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            wintypes.UINT,
+        ]
+        user32.SetWindowPos.restype = wintypes.BOOL
+        user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+        user32.GetWindowLongW.restype = wintypes.LONG
+        user32.SetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int, wintypes.LONG]
+        user32.SetWindowLongW.restype = wintypes.LONG
+        user32.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
+        user32.MonitorFromWindow.restype = wintypes.HMONITOR
+        user32.GetMonitorInfoW.argtypes = [wintypes.HMONITOR, ctypes.c_void_p]
+        user32.GetMonitorInfoW.restype = wintypes.BOOL
+        user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+        user32.GetWindowRect.restype = wintypes.BOOL
+        _WIN32_USER32_READY = True
+    return user32
+
+
+def is_win32_topmost(hwnd: int) -> bool:
+    """检查窗口当前是否仍处于 Windows 原生 TOPMOST 层级。"""
+    if sys.platform != "win32" or not hwnd:
+        return False
+    try:
+        from ctypes import wintypes
+
+        GWL_EXSTYLE = -20
+        WS_EX_TOPMOST = 0x00000008
+        return bool(_get_user32().GetWindowLongW(wintypes.HWND(hwnd), GWL_EXSTYLE) & WS_EX_TOPMOST)
+    except Exception:
+        return False
+
+
+def _win32_has_adjacent_monitor(hwnd: int, edge: str, probe_offset: int = 12) -> bool | None:
+    """
+    在物理像素坐标系中检查当前显示器外侧是否存在相邻显示器（修复 125%/150% 缩放多屏时
+    Qt 逻辑坐标出现空隙导致共享内边被误判为外边贴边的问题）。
+    """
+    if sys.platform != "win32" or not hwnd:
+        return None
+    try:
+        from ctypes import wintypes
+
+        class _MONITORINFO(ctypes.Structure):
+            _fields_ = [
+                ("cbSize", wintypes.DWORD),
+                ("rcMonitor", wintypes.RECT),
+                ("rcWork", wintypes.RECT),
+                ("dwFlags", wintypes.DWORD),
+            ]
+
+        user32 = _get_user32()
+        MONITOR_DEFAULTTONEAREST = 2
+        cur_hmon = user32.MonitorFromWindow(wintypes.HWND(hwnd), MONITOR_DEFAULTTONEAREST)
+        if not cur_hmon:
+            return None
+        cur_info = _MONITORINFO()
+        cur_info.cbSize = ctypes.sizeof(_MONITORINFO)
+        if not user32.GetMonitorInfoW(cur_hmon, ctypes.byref(cur_info)):
+            return None
+
+        win_rc = wintypes.RECT()
+        if not user32.GetWindowRect(wintypes.HWND(hwnd), ctypes.byref(win_rc)):
+            return None
+
+        cx = (win_rc.left + win_rc.right) // 2
+        cy = (win_rc.top + win_rc.bottom) // 2
+        if edge == "left":
+            px, py = cur_info.rcMonitor.left - probe_offset, cy
+        elif edge == "right":
+            px, py = cur_info.rcMonitor.right + probe_offset, cy
+        else:
+            px, py = cx, cur_info.rcMonitor.top - probe_offset
+
+        found = [False]
+        monitor_enum_proc = ctypes.WINFUNCTYPE(
+            wintypes.BOOL,
+            wintypes.HMONITOR,
+            wintypes.HDC,
+            ctypes.POINTER(wintypes.RECT),
+            wintypes.LPARAM,
+        )
+
+        def _cb(hmon, _hdc, lprect, _lparam):
+            if hmon == cur_hmon:
+                return True
+            r = lprect.contents
+            if r.left <= px < r.right and r.top <= py < r.bottom:
+                found[0] = True
+                return False
+            return True
+
+        cb_fn = monitor_enum_proc(_cb)
+        user32.EnumDisplayMonitors(None, None, cb_fn, 0)
+        return found[0]
+    except Exception:
+        return None
+
+
 def set_win32_topmost(hwnd: int, topmost: bool) -> None:
     """调用 Windows 原生 API 强制置顶或取消置顶（不抢占当前输入焦点）"""
     if sys.platform != "win32" or not hwnd:
         return
     try:
-        HWND_TOPMOST = -1
-        HWND_NOTOPMOST = -2
+        from ctypes import wintypes
+
+        HWND_TOPMOST = wintypes.HWND(-1)
+        HWND_NOTOPMOST = wintypes.HWND(-2)
         SWP_NOMOVE = 0x0002
         SWP_NOSIZE = 0x0001
         SWP_NOACTIVATE = 0x0010
@@ -189,8 +305,8 @@ def set_win32_topmost(hwnd: int, topmost: bool) -> None:
         flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE
         if topmost:
             flags |= SWP_SHOWWINDOW
-        ctypes.windll.user32.SetWindowPos(
-            hwnd,
+        _get_user32().SetWindowPos(
+            wintypes.HWND(hwnd),
             HWND_TOPMOST if topmost else HWND_NOTOPMOST,
             0,
             0,
@@ -207,14 +323,16 @@ def raise_win32_window(hwnd: int, topmost: bool) -> None:
     if sys.platform != "win32" or not hwnd:
         return
     try:
-        HWND_TOPMOST = -1
-        HWND_TOP = 0
+        from ctypes import wintypes
+
+        HWND_TOPMOST = wintypes.HWND(-1)
+        HWND_TOP = wintypes.HWND(0)
         SWP_NOMOVE = 0x0002
         SWP_NOSIZE = 0x0001
         SWP_NOACTIVATE = 0x0010
         SWP_SHOWWINDOW = 0x0040
-        ctypes.windll.user32.SetWindowPos(
-            hwnd,
+        _get_user32().SetWindowPos(
+            wintypes.HWND(hwnd),
             HWND_TOPMOST if topmost else HWND_TOP,
             0,
             0,
@@ -533,6 +651,7 @@ class FloatingTickerWindow(QWidget):
             and not bool(self.cfg.get("always_on_top", True))
         ):
             QTimer.singleShot(1200, self._try_collapse_to_edge)
+        QTimer.singleShot(220, self._sync_window_topmost)
 
     def _setup_window_flags(self) -> None:
         self.setWindowTitle("看盘小助手")
@@ -1151,17 +1270,19 @@ class FloatingTickerWindow(QWidget):
     def _apply_click_through(self, enabled: bool, notify: bool = True) -> None:
         if enabled:
             self._cancel_anomaly_auto_expand()
-        if enabled and self._edge_collapsed:
+        if enabled and (self._edge_collapsed or self._edge_animating):
             self._expand_from_edge(animate=False)
         self.cfg["click_through"] = enabled
         save_config(self.cfg)
         self.setAttribute(Qt.WA_TransparentForMouseEvents, enabled)
         if sys.platform == "win32":
-            hwnd = int(self.winId())
+            from ctypes import wintypes
+
+            hwnd = wintypes.HWND(int(self.winId()))
             GWL_EXSTYLE = -20
             WS_EX_TRANSPARENT = 0x00000020
             WS_EX_LAYERED = 0x00080000
-            user32 = ctypes.windll.user32
+            user32 = _get_user32()
             style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
             if enabled:
                 style |= WS_EX_TRANSPARENT | WS_EX_LAYERED
@@ -1230,10 +1351,10 @@ class FloatingTickerWindow(QWidget):
     def _activate_from_external(self) -> None:
         if not self.isVisible():
             self.show()
-        if self._edge_collapsed:
+        if self._edge_collapsed or self._edge_animating:
             self._expand_from_edge(animate=False)
         self.raise_()
-        self._enforce_topmost()
+        self._sync_window_topmost()
         if time.monotonic() - self._last_refresh_ts >= 3.0:
             self.refresh_quotes(force_full=False)
 
@@ -1261,7 +1382,7 @@ class FloatingTickerWindow(QWidget):
         from widgets.hotkey_dialog import HotkeySettingsDialog
 
         self._cancel_anomaly_auto_expand()
-        if self._edge_collapsed:
+        if self._edge_collapsed or self._edge_animating:
             self._expand_from_edge(animate=False)
         self._modal_open = True
         try:
@@ -1310,20 +1431,32 @@ class FloatingTickerWindow(QWidget):
 
     def toggle_visibility(self) -> None:
         if self.isVisible():
-            if self._edge_collapsed:
+            if self._edge_collapsed or self._edge_animating:
                 self._expand_from_edge(animate=False)
             self.hide()
         else:
             self.show()
-            if self._edge_collapsed:
+            if self._edge_collapsed or self._edge_animating:
                 self._expand_from_edge(animate=False)
             self.raise_()
-            self._enforce_topmost()
+            self._sync_window_topmost()
+
+    def _should_stay_topmost(self) -> bool:
+        if bool(self.cfg.get("always_on_top", True)):
+            return True
+        # Pin 关闭但启用了贴边隐藏且当前已吸附边缘时，保持 5px 暗条与临时弹开卡片在最前，
+        # 避免被最大化/置顶窗口盖住导致鼠标移到边缘也看不见、弹不出来
+        return bool(self.cfg.get("edge_auto_hide", True)) and bool(self._docked_edge)
+
+    def _sync_window_topmost(self) -> None:
+        if not self.isVisible():
+            return
+        set_win32_topmost(int(self.winId()), self._should_stay_topmost())
 
     def _enforce_topmost(self) -> None:
         if not self.isVisible():
             return
-        if bool(self.cfg.get("always_on_top", True)):
+        if self._should_stay_topmost():
             set_win32_topmost(int(self.winId()), True)
 
     def _build_context_menu(self, for_tray: bool = False) -> QMenu:
@@ -1570,7 +1703,7 @@ class FloatingTickerWindow(QWidget):
                 old_menu.deleteLater()
 
     def reset_compact_size(self) -> None:
-        if self._edge_collapsed:
+        if self._edge_collapsed or self._edge_animating:
             self._expand_from_edge(animate=False)
         self._manual_height = False
         self.cfg["window_width"] = 200 if bool(self.cfg.get("minimal_mode", True)) else 252
@@ -1584,7 +1717,7 @@ class FloatingTickerWindow(QWidget):
         self._apply_responsive_layout()
 
     def toggle_minimal_mode(self) -> None:
-        if self._edge_collapsed:
+        if self._edge_collapsed or self._edge_animating:
             self._expand_from_edge(animate=False)
         new_val = not bool(self.cfg.get("minimal_mode", True))
         self.cfg["minimal_mode"] = new_val
@@ -1657,7 +1790,7 @@ class FloatingTickerWindow(QWidget):
         if not new_val:
             self._cancel_anomaly_auto_expand()
             self._edge_hide_timer.stop()
-            if self._edge_collapsed:
+            if self._edge_collapsed or self._edge_animating:
                 self._expand_from_edge(animate=False)
             self._docked_edge = None
             self.cfg["docked_edge"] = None
@@ -1667,6 +1800,7 @@ class FloatingTickerWindow(QWidget):
             self.cfg["docked_edge"] = edge
             if edge:
                 self._snap_to_edge(edge)
+        self._sync_window_topmost()
         save_config(self.cfg)
         self._sync_tray_menu()
 
@@ -1884,7 +2018,7 @@ class FloatingTickerWindow(QWidget):
     # ---- 靠边自动隐藏（类似 QQ 贴边缩成 4px 极细暗条） ----
 
     def _detect_dockable_edge(self, rect: QRect) -> str | None:
-        """检测窗口是否贴近当前屏幕的外侧左/右/上边缘（多屏共享内边不强行吸附）。"""
+        """检测窗口是否贴近当前屏幕的外侧左/右/上边缘（多屏共享内边不强行吸附，兼容 125%/150% DPI 物理坐标）。"""
         screen = QApplication.screenAt(rect.center()) or QApplication.primaryScreen()
         if screen is None:
             return None
@@ -1892,15 +2026,22 @@ class FloatingTickerWindow(QWidget):
         other_screens = [s for s in QApplication.screens() if s is not screen]
         cy = rect.center().y()
         cx = rect.center().x()
+        hwnd = int(self.winId()) if self.isVisible() else 0
+
+        def _has_neighbor(edge: str, qt_px: int, qt_py: int) -> bool:
+            win32_res = _win32_has_adjacent_monitor(hwnd, edge)
+            if win32_res is not None:
+                return win32_res
+            return any(s.geometry().contains(qt_px, qt_py) for s in other_screens)
 
         if rect.left() - geo.left() <= self.EDGE_SNAP_MARGIN:
-            if not any(s.geometry().contains(geo.left() - 10, cy) for s in other_screens):
+            if not _has_neighbor("left", geo.left() - 10, cy):
                 return "left"
         if geo.right() - rect.right() <= self.EDGE_SNAP_MARGIN:
-            if not any(s.geometry().contains(geo.right() + 10, cy) for s in other_screens):
+            if not _has_neighbor("right", geo.right() + 10, cy):
                 return "right"
         if rect.top() - geo.top() <= self.EDGE_SNAP_MARGIN:
-            if not any(s.geometry().contains(cx, geo.top() - 10) for s in other_screens):
+            if not _has_neighbor("top", cx, geo.top() - 10):
                 return "top"
         return None
 
@@ -1985,6 +2126,7 @@ class FloatingTickerWindow(QWidget):
         self._edge_anim.setStartValue(start_rect)
         self._edge_anim.setEndValue(end_rect)
         self._edge_anim.start()
+        set_win32_topmost(int(self.winId()), True)
 
     def _expand_from_edge(self, animate: bool = True) -> None:
         self._edge_hide_timer.stop()
@@ -2093,7 +2235,7 @@ class FloatingTickerWindow(QWidget):
         self._expanded_geom = QRect(self.geometry())
         self._apply_responsive_layout()
         self.raise_()
-        raise_win32_window(int(self.winId()), bool(self.cfg.get("always_on_top", True)))
+        raise_win32_window(int(self.winId()), self._should_stay_topmost())
 
         pending = self._pending_anomaly_sweeps
         self._pending_anomaly_sweeps = []
@@ -2108,6 +2250,8 @@ class FloatingTickerWindow(QWidget):
 
     def _on_edge_anim_finished(self) -> None:
         self._edge_animating = False
+        if not self.isVisible():
+            return
         if self._edge_collapsed:
             if not self._edge_cursor_poll.isActive():
                 self._edge_cursor_poll.start()
@@ -2117,6 +2261,36 @@ class FloatingTickerWindow(QWidget):
         else:
             target = QRect(self._expanded_geom) if self._expanded_geom.width() >= self.MIN_WIDTH else QRect(self.geometry())
             self._finish_expand_show_card(target)
+
+    def _ensure_collapsed_on_screen(self) -> None:
+        """屏幕分辨率变化/拔掉副屏/休眠唤醒后，若收起的 5px 暗条掉出所有屏幕范围，自动拉回主屏边缘。"""
+        fg = self.frameGeometry()
+        probe = fg.adjusted(-10, -10, 10, 10)
+        if any(s.geometry().intersects(probe) for s in QApplication.screens()):
+            return
+        primary = QApplication.primaryScreen()
+        if primary is None:
+            return
+        geo = primary.geometry()
+        avail = primary.availableGeometry()
+        edge = self._docked_edge if self._docked_edge in ("left", "right", "top") else "right"
+        self._docked_edge = edge
+        w = max(
+            self.MIN_WIDTH,
+            min(self.MAX_WIDTH, self._expanded_geom.width() or int(self.cfg.get("window_width", 200))),
+        )
+        h = max(
+            self.MIN_HEIGHT,
+            min(self.MAX_HEIGHT, self._expanded_geom.height() or int(self.cfg.get("window_height") or 220)),
+        )
+        if edge == "left":
+            exp = QRect(geo.left(), max(avail.top(), min(avail.center().y() - h // 2, avail.bottom() - h)), w, h)
+        elif edge == "right":
+            exp = QRect(geo.right() - w + 1, max(avail.top(), min(avail.center().y() - h // 2, avail.bottom() - h)), w, h)
+        else:
+            exp = QRect(max(avail.left(), min(avail.center().x() - w // 2, avail.right() - w)), geo.top(), w, h)
+        self._expanded_geom = exp
+        self.setGeometry(self._collapsed_rect_for(edge, exp))
 
     def _is_cursor_in_edge_hotzone(self) -> bool:
         """判断鼠标是否触及侧边暗条热区（10px 宽容度，兼容 125%/150% HiDPI 与快速滑边）。"""
@@ -2130,8 +2304,15 @@ class FloatingTickerWindow(QWidget):
         if not self._edge_collapsed or not self.isVisible():
             self._edge_cursor_poll.stop()
             return
+        if self._edge_animating and self._edge_anim.state() != QVariantAnimation.Running:
+            self._edge_animating = False
+        self._ensure_collapsed_on_screen()
         if self._is_cursor_in_edge_hotzone():
             self._expand_from_edge(animate=True)
+            return
+        # 仅在系统意外降级窗口层级时轻柔恢复 TOPMOST，避免暗条被其他窗口遮死
+        if sys.platform == "win32" and not is_win32_topmost(int(self.winId())):
+            set_win32_topmost(int(self.winId()), True)
 
     def _save_window_geom_to_cfg(self) -> None:
         g = self._expanded_geom if (self._edge_collapsed and self._expanded_geom.width() >= self.MIN_WIDTH) else self.geometry()
@@ -2192,7 +2373,7 @@ class FloatingTickerWindow(QWidget):
         pos = self.pos()
         self.move(pos)
         self.show()
-        set_win32_topmost(int(self.winId()), new_val)
+        self._sync_window_topmost()
         if new_val:
             self.raise_()
             self._pin_timer.start()
@@ -2324,7 +2505,7 @@ class FloatingTickerWindow(QWidget):
         from widgets.search_dialog import SearchStockDialog
 
         self._cancel_anomaly_auto_expand()
-        if self._edge_collapsed:
+        if self._edge_collapsed or self._edge_animating:
             self._expand_from_edge(animate=False)
         self._modal_open = True
         try:
@@ -2807,7 +2988,7 @@ class FloatingTickerWindow(QWidget):
         etype = event.type()
         if etype not in (QEvent.MouseMove, QEvent.MouseButtonPress, QEvent.MouseButtonRelease):
             return super().eventFilter(watched, event)
-        if not self.isVisible() or bool(self.cfg.get("click_through", False)) or self._edge_collapsed:
+        if not self.isVisible() or bool(self.cfg.get("click_through", False)) or self._edge_collapsed or self._edge_animating:
             return super().eventFilter(watched, event)
 
         # 只关注发生在主窗口及其内部子控件上的鼠标事件
@@ -2840,6 +3021,7 @@ class FloatingTickerWindow(QWidget):
                 self._expanded_geom = QRect(self.geometry())
                 if bool(self.cfg.get("edge_auto_hide", True)):
                     self._docked_edge = self._detect_dockable_edge(self.frameGeometry())
+                self._sync_window_topmost()
                 self._save_window_geom_to_cfg()
                 save_config(self.cfg)
                 return True
@@ -2866,6 +3048,18 @@ class FloatingTickerWindow(QWidget):
             self._edge_hide_timer.stop()
         if hasattr(self, "_edge_cursor_poll"):
             self._edge_cursor_poll.stop()
+        if hasattr(self, "_edge_anim") and self._edge_anim.state() == QVariantAnimation.Running:
+            self._edge_anim.stop()
+            self._edge_animating = False
+            if self._edge_collapsed and self._docked_edge and self._expanded_geom.width() >= self.MIN_WIDTH:
+                self.setGeometry(self._collapsed_rect_for(self._docked_edge, self._expanded_geom))
+            elif not self._edge_collapsed:
+                target = QRect(self._expanded_geom) if self._expanded_geom.width() >= self.MIN_WIDTH else QRect(self.geometry())
+                self.edge_strip.hide()
+                self._outer_layout.setContentsMargins(2, 2, 2, 2)
+                self.setMinimumSize(self.MIN_WIDTH, self.MIN_HEIGHT)
+                self.setGeometry(target)
+                self.card.show()
         self._cancel_anomaly_auto_expand(clear_pending=True)
         super().hideEvent(event)
 
@@ -2924,8 +3118,8 @@ class FloatingTickerWindow(QWidget):
 
     def mousePressEvent(self, event) -> None:  # noqa: N802
         self._cancel_anomaly_auto_expand()
-        if self._edge_collapsed:
-            self._expand_from_edge(animate=True)
+        if self._edge_collapsed or self._edge_animating:
+            self._expand_from_edge(animate=False)
             event.accept()
             return
         if event.button() == Qt.LeftButton:
@@ -2969,6 +3163,7 @@ class FloatingTickerWindow(QWidget):
                     self._expanded_geom = QRect(self.geometry())
             else:
                 self._expanded_geom = QRect(self.geometry())
+            self._sync_window_topmost()
             self._save_window_geom_to_cfg()
             save_config(self.cfg)
             self.unsetCursor()
