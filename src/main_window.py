@@ -62,6 +62,7 @@ from market_api import (
     StockQuote,
     fetch_dashboard_data,
     format_amount,
+    is_index_secid,
 )
 from widgets.hotkey import WindowsHotkeyFilter
 from widgets.sparkline import SparklineWidget
@@ -418,6 +419,7 @@ class FloatingTickerWindow(QWidget):
     CORNER_MARGIN = 11
     EDGE_SNAP_MARGIN = 14
     EDGE_STRIP_THICKNESS = 5
+    ANOMALY_RETRACT_DELAY_MS = 1220
     MIN_WIDTH = 165
     MAX_WIDTH = 680
     MIN_HEIGHT = 96
@@ -447,6 +449,10 @@ class FloatingTickerWindow(QWidget):
         self._last_refresh_ts: float = 0.0
         self._last_calendar_date: str = datetime.now().strftime("%Y%m%d")
         self._manual_group_override_key: tuple[str, str] | None = None
+        # 异动检测状态：secid -> {"date", "last_ts", "history": [(ts, price, pct)], "last_dir", "last_trigger_ts"}
+        self._anomaly_state: dict[str, dict] = {}
+        self._anomaly_auto_expand_active: bool = False
+        self._pending_anomaly_sweeps: list[tuple[str, str]] = []
 
         # 靠边自动隐藏状态
         self._docked_edge: str | None = (
@@ -491,6 +497,10 @@ class FloatingTickerWindow(QWidget):
         self._edge_hide_timer.setInterval(420)
         self._edge_hide_timer.timeout.connect(self._try_collapse_to_edge)
 
+        self._anomaly_retract_timer = QTimer(self)
+        self._anomaly_retract_timer.setSingleShot(True)
+        self._anomaly_retract_timer.timeout.connect(self._try_retract_after_anomaly)
+
         self._edge_cursor_poll = QTimer(self)
         self._edge_cursor_poll.setInterval(50)
         self._edge_cursor_poll.timeout.connect(self._poll_cursor_for_edge_expand)
@@ -517,7 +527,11 @@ class FloatingTickerWindow(QWidget):
         QTimer.singleShot(180, self._enforce_topmost)
         if bool(self.cfg.get("click_through", False)):
             QTimer.singleShot(90, lambda: self._apply_click_through(True, notify=False))
-        elif self._docked_edge and bool(self.cfg.get("edge_auto_hide", True)):
+        elif (
+            self._docked_edge
+            and bool(self.cfg.get("edge_auto_hide", True))
+            and not bool(self.cfg.get("always_on_top", True))
+        ):
             QTimer.singleShot(1200, self._try_collapse_to_edge)
 
     def _setup_window_flags(self) -> None:
@@ -826,7 +840,9 @@ class FloatingTickerWindow(QWidget):
         pinned = bool(self.cfg.get("always_on_top", True))
         self.btn_pin.setIcon(create_pin_icon(pinned=pinned, muted=muted))
         self.btn_pin.setToolTip(
-            "已强制置顶（点击取消置顶）" if pinned else "点击 Pin 强制置于所有窗口最前面"
+            "已强制置顶且贴边不自动隐藏（点击取消置顶）"
+            if pinned
+            else "点击 Pin 强制置顶（贴边时不自动隐藏）"
         )
         hover_bg = "rgba(255, 255, 255, 0.14)"
         hover_bd = "rgba(255, 255, 255, 0.22)"
@@ -1133,6 +1149,8 @@ class FloatingTickerWindow(QWidget):
         self.setWindowOpacity(self.cfg["opacity"])
 
     def _apply_click_through(self, enabled: bool, notify: bool = True) -> None:
+        if enabled:
+            self._cancel_anomaly_auto_expand()
         if enabled and self._edge_collapsed:
             self._expand_from_edge(animate=False)
         self.cfg["click_through"] = enabled
@@ -1242,6 +1260,7 @@ class FloatingTickerWindow(QWidget):
     def open_hotkey_dialog(self) -> None:
         from widgets.hotkey_dialog import HotkeySettingsDialog
 
+        self._cancel_anomaly_auto_expand()
         if self._edge_collapsed:
             self._expand_from_edge(animate=False)
         self._modal_open = True
@@ -1424,6 +1443,17 @@ class FloatingTickerWindow(QWidget):
         act_vwap.triggered.connect(self.toggle_show_vwap)
         menu.addAction(act_vwap)
 
+        anomaly_label = (
+            "异动扫光提醒（涨红跌绿）"
+            if bool(self.cfg.get("red_up", True))
+            else "异动扫光提醒（绿涨红跌）"
+        )
+        act_anomaly = QAction(anomaly_label, menu)
+        act_anomaly.setCheckable(True)
+        act_anomaly.setChecked(bool(self.cfg.get("anomaly_sweep", True)))
+        act_anomaly.triggered.connect(self.toggle_anomaly_sweep)
+        menu.addAction(act_anomaly)
+
         act_soft_amp = QAction("固定振幅软刻度（按比例压平小波动）", menu)
         act_soft_amp.setCheckable(True)
         act_soft_amp.setChecked(bool(self.cfg.get("fixed_amplitude_scale", False)))
@@ -1603,6 +1633,18 @@ class FloatingTickerWindow(QWidget):
         self._apply_row_styles()
         self._sync_tray_menu()
 
+    def toggle_anomaly_sweep(self) -> None:
+        new_val = not bool(self.cfg.get("anomaly_sweep", True))
+        self.cfg["anomaly_sweep"] = new_val
+        save_config(self.cfg)
+        if not new_val:
+            self._pending_anomaly_sweeps.clear()
+            for row in self._rows.values():
+                row.stop_anomaly_sweep()
+            if self._anomaly_auto_expand_active:
+                self._try_retract_after_anomaly()
+        self._sync_tray_menu()
+
     def toggle_soft_amplitude_scale(self) -> None:
         self.cfg["fixed_amplitude_scale"] = not bool(self.cfg.get("fixed_amplitude_scale", False))
         save_config(self.cfg)
@@ -1613,6 +1655,7 @@ class FloatingTickerWindow(QWidget):
         new_val = not bool(self.cfg.get("edge_auto_hide", True))
         self.cfg["edge_auto_hide"] = new_val
         if not new_val:
+            self._cancel_anomaly_auto_expand()
             self._edge_hide_timer.stop()
             if self._edge_collapsed:
                 self._expand_from_edge(animate=False)
@@ -1902,6 +1945,8 @@ class FloatingTickerWindow(QWidget):
             return False
         if bool(self.cfg.get("click_through", False)):
             return False
+        if bool(self.cfg.get("always_on_top", True)):
+            return False
         if self._drag_pos is not None or self._resizing_edges or self._modal_open:
             return False
         if QApplication.activePopupWidget() is not None:
@@ -1911,6 +1956,8 @@ class FloatingTickerWindow(QWidget):
         return True
 
     def _try_collapse_to_edge(self) -> None:
+        if bool(self.cfg.get("always_on_top", True)):
+            return
         now = time.monotonic()
         if now < self._expand_grace_until and not self._edge_collapsed and self._docked_edge:
             remain_ms = int((self._expand_grace_until - now) * 1000) + 120
@@ -1979,6 +2026,62 @@ class FloatingTickerWindow(QWidget):
         else:
             self._finish_expand_show_card(target)
 
+    def _cancel_anomaly_auto_expand(self, clear_pending: bool = False) -> None:
+        self._anomaly_auto_expand_active = False
+        if hasattr(self, "_anomaly_retract_timer"):
+            self._anomaly_retract_timer.stop()
+        if clear_pending:
+            self._pending_anomaly_sweeps.clear()
+
+    def _try_retract_after_anomaly(self) -> None:
+        if not self._anomaly_auto_expand_active:
+            return
+        self._anomaly_auto_expand_active = False
+        self._pending_anomaly_sweeps.clear()
+        self._expand_grace_until = 0.0
+        self._try_collapse_to_edge()
+
+    def _play_anomaly_sweeps_now(self, sweeps: list[tuple[str, str]]) -> None:
+        scrolled = False
+        for secid, direction in sweeps:
+            row = self._rows.get(secid)
+            if row is None:
+                continue
+            if not scrolled and self.scroll_area.isVisible():
+                self.scroll_area.ensureWidgetVisible(row, 0, 4)
+                scrolled = True
+            row.trigger_anomaly_sweep(direction)
+
+    def _handle_anomaly_sweeps(self, sweeps: list[tuple[str, str]]) -> None:
+        if not sweeps or not bool(self.cfg.get("anomaly_sweep", True)) or not self.isVisible():
+            return
+        if self._edge_collapsed:
+            if (
+                self._modal_open
+                or self._drag_pos is not None
+                or self._resizing_edges
+                or bool(self.cfg.get("click_through", False))
+            ):
+                return
+            existing = dict(self._pending_anomaly_sweeps)
+            for secid, direction in sweeps:
+                existing[secid] = direction
+            self._pending_anomaly_sweeps = list(existing.items())
+            self._anomaly_auto_expand_active = True
+            self._expand_from_edge(animate=True)
+            return
+
+        if self._edge_animating:
+            existing = dict(self._pending_anomaly_sweeps)
+            for secid, direction in sweeps:
+                existing[secid] = direction
+            self._pending_anomaly_sweeps = list(existing.items())
+            return
+
+        self._play_anomaly_sweeps_now(sweeps)
+        if self._anomaly_auto_expand_active and hasattr(self, "_anomaly_retract_timer"):
+            self._anomaly_retract_timer.start(self.ANOMALY_RETRACT_DELAY_MS)
+
     def _finish_expand_show_card(self, target: QRect) -> None:
         self._edge_animating = False
         self._edge_collapsed = False
@@ -1991,6 +2094,13 @@ class FloatingTickerWindow(QWidget):
         self._apply_responsive_layout()
         self.raise_()
         raise_win32_window(int(self.winId()), bool(self.cfg.get("always_on_top", True)))
+
+        pending = self._pending_anomaly_sweeps
+        self._pending_anomaly_sweeps = []
+        if pending and bool(self.cfg.get("anomaly_sweep", True)) and self.isVisible():
+            self._play_anomaly_sweeps_now(pending)
+        if self._anomaly_auto_expand_active and hasattr(self, "_anomaly_retract_timer"):
+            self._anomaly_retract_timer.start(self.ANOMALY_RETRACT_DELAY_MS)
 
     def _on_edge_anim_value(self, value) -> None:
         if isinstance(value, QRect):
@@ -2072,6 +2182,12 @@ class FloatingTickerWindow(QWidget):
         self.cfg["always_on_top"] = new_val
         save_config(self.cfg)
 
+        if new_val:
+            self._cancel_anomaly_auto_expand()
+            self._edge_hide_timer.stop()
+            if self._edge_collapsed or self._edge_animating:
+                self._expand_from_edge(animate=False)
+
         self.setWindowFlag(Qt.WindowStaysOnTopHint, new_val)
         pos = self.pos()
         self.move(pos)
@@ -2088,6 +2204,14 @@ class FloatingTickerWindow(QWidget):
         self._last_toolbar_state = None
         self._update_pin_button_style(muted=not self._hovered)
         self._sync_tray_menu()
+        if (
+            not new_val
+            and bool(self.cfg.get("edge_auto_hide", True))
+            and self._docked_edge
+            and not self._edge_collapsed
+            and not self.frameGeometry().adjusted(-6, -6, 6, 6).contains(QCursor.pos())
+        ):
+            self._edge_hide_timer.start()
 
     def _apply_sse_label_colors(self, amt_color: str, pred_color: str, diff_color: str | None = None) -> None:
         prev_amt, prev_pred, prev_diff = self._last_sse_colors
@@ -2179,6 +2303,7 @@ class FloatingTickerWindow(QWidget):
             self._manual_group_override_key = None
             self._last_full_refresh_ts = 0.0
             self._quote_cache.clear()
+            self._anomaly_state.clear()
             self._turnover_cache = None
             force_rollover = True
 
@@ -2198,6 +2323,7 @@ class FloatingTickerWindow(QWidget):
     def open_search_dialog(self) -> None:
         from widgets.search_dialog import SearchStockDialog
 
+        self._cancel_anomaly_auto_expand()
         if self._edge_collapsed:
             self._expand_from_edge(animate=False)
         self._modal_open = True
@@ -2339,6 +2465,7 @@ class FloatingTickerWindow(QWidget):
         )
         if purge_cache and secid != SSE_SECID and not still_used:
             self._quote_cache.pop(secid, None)
+            self._anomaly_state.pop(secid, None)
         save_config(self.cfg)
 
         row = self._rows.pop(secid, None)
@@ -2479,6 +2606,109 @@ class FloatingTickerWindow(QWidget):
         self.sse_left_box.setToolTip(sse_tip)
         self.sse_right_box.setToolTip(sse_tip)
 
+    @staticmethod
+    def _anomaly_thresholds(secid: str, market: str, code: str) -> tuple[float, float, float]:
+        """返回 (单次刷新异动阈值%, 90秒累计异动阈值%, 同向冷却秒数)。"""
+        if is_index_secid(secid, market, code):
+            return (0.15, 0.30, 12.0)
+        if market in ("基", "板"):
+            return (0.30, 0.60, 12.0)
+        return (0.45, 0.90, 12.0)
+
+    def _detect_price_anomaly(
+        self,
+        secid: str,
+        quote: StockQuote,
+        prev_quote: StockQuote | None,
+    ) -> str | None:
+        """
+        检测单只标的股价是否出现上涨/下跌异动，返回 'up' | 'down' | None。
+        采用「单次刷新脉冲 + 90 秒滑动窗口累计急涨急跌」双判据，并带冷却与防误触保护：
+        - 首次加载、跨交易日、长时间休眠/隐藏后恢复均只重置基线，不误报扫光。
+        - 同向冷却 12s，但遇反向急拉/急跌可立即触发。
+        """
+        if quote.price <= 0:
+            return None
+        now_ts = time.monotonic()
+        cur_pct = float(quote.change_pct)
+        cur_price = float(quote.price)
+        trade_date = quote.trade_date or ""
+
+        state = self._anomaly_state.get(secid)
+        refresh_sec = max(2, int(self.cfg.get("refresh_seconds", 5)))
+        max_gap = 75.0 if quote.market == "板" else max(30.0, refresh_sec * 3.0)
+
+        if (
+            state is None
+            or prev_quote is None
+            or prev_quote.price <= 0
+            or (trade_date and state.get("date") and trade_date != state["date"])
+            or (now_ts - float(state.get("last_ts", 0.0))) > max_gap
+        ):
+            self._anomaly_state[secid] = {
+                "date": trade_date,
+                "last_ts": now_ts,
+                "history": [(now_ts, cur_price, cur_pct)],
+                "last_dir": None,
+                "last_trigger_ts": 0.0,
+            }
+            return None
+
+        history: list[tuple[float, float, float]] = state["history"]
+        prev_price = float(prev_quote.price)
+        prev_pct = float(prev_quote.change_pct)
+        if quote.pre_close > 0:
+            delta_pct = cur_pct - prev_pct
+        else:
+            delta_pct = ((cur_price - prev_price) / prev_price * 100.0) if prev_price > 0 else 0.0
+
+        window_sec = 90.0
+        cutoff = now_ts - window_sec
+        history = [pt for pt in history if pt[0] >= cutoff]
+        history.append((now_ts, cur_price, cur_pct))
+        state["history"] = history
+        state["last_ts"] = now_ts
+        if trade_date:
+            state["date"] = trade_date
+
+        if abs(delta_pct) < 1e-6:
+            return None
+
+        tick_thresh, win_thresh, cooldown = self._anomaly_thresholds(secid, quote.market, quote.code)
+
+        # 滑动窗口内相对起点或极值的急涨/急跌幅度
+        min_ref_pct = min(pt[2] for pt in history[:-1]) if len(history) > 1 else prev_pct
+        max_ref_pct = max(pt[2] for pt in history[:-1]) if len(history) > 1 else prev_pct
+        min_ref_price = min(pt[1] for pt in history[:-1]) if len(history) > 1 else prev_price
+        max_ref_price = max(pt[1] for pt in history[:-1]) if len(history) > 1 else prev_price
+
+        if quote.pre_close > 0:
+            win_up = cur_pct - min_ref_pct
+            win_down = cur_pct - max_ref_pct
+        else:
+            win_up = ((cur_price - min_ref_price) / min_ref_price * 100.0) if min_ref_price > 0 else 0.0
+            win_down = ((cur_price - max_ref_price) / max_ref_price * 100.0) if max_ref_price > 0 else 0.0
+
+        direction: str | None = None
+        if delta_pct >= tick_thresh or (delta_pct > 0 and win_up >= win_thresh):
+            direction = "up"
+        elif delta_pct <= -tick_thresh or (delta_pct < 0 and win_down <= -win_thresh):
+            direction = "down"
+
+        if direction is None:
+            return None
+
+        last_dir = state.get("last_dir")
+        last_trigger_ts = float(state.get("last_trigger_ts", 0.0))
+        if direction == last_dir and (now_ts - last_trigger_ts) < cooldown:
+            return None
+
+        # 触发后重置窗口基线为当前点，避免同一波拉升在 90s 内连续重复刷屏
+        state["history"] = [(now_ts, cur_price, cur_pct)]
+        state["last_dir"] = direction
+        state["last_trigger_ts"] = now_ts
+        return direction
+
     def _on_quotes_ready(
         self,
         data: dict[str, StockQuote],
@@ -2490,8 +2720,13 @@ class FloatingTickerWindow(QWidget):
             self._last_full_refresh_ts = self._last_refresh_ts
             self._last_full_refresh_minute = datetime.now().strftime("%Y%m%d%H%M")
         name_updated = False
+        triggered_sweeps: list[tuple[str, str]] = []
+        can_sweep = bool(self.cfg.get("anomaly_sweep", True)) and self.isVisible()
         for secid, quote in data.items():
+            sweep_dir: str | None = None
             if not quote.error:
+                prev_quote = self._quote_cache.get(secid)
+                sweep_dir = self._detect_price_anomaly(secid, quote, prev_quote)
                 self._quote_cache[secid] = quote
                 for item in self.cfg.get("stocks", []):
                     if item["secid"] == secid and quote.name and item.get("name") != quote.name:
@@ -2500,6 +2735,10 @@ class FloatingTickerWindow(QWidget):
             row = self._rows.get(secid)
             if row is not None:
                 row.update_quote(quote)
+                if can_sweep and sweep_dir:
+                    triggered_sweeps.append((secid, sweep_dir))
+        if triggered_sweeps:
+            self._handle_anomaly_sweeps(triggered_sweeps)
         if turnover is not None:
             if not turnover.error:
                 self._turnover_cache = turnover
@@ -2627,6 +2866,7 @@ class FloatingTickerWindow(QWidget):
             self._edge_hide_timer.stop()
         if hasattr(self, "_edge_cursor_poll"):
             self._edge_cursor_poll.stop()
+        self._cancel_anomaly_auto_expand(clear_pending=True)
         super().hideEvent(event)
 
     def resizeEvent(self, event) -> None:  # noqa: N802
@@ -2637,6 +2877,7 @@ class FloatingTickerWindow(QWidget):
 
     def enterEvent(self, event) -> None:  # noqa: N802
         self._hovered = True
+        self._cancel_anomaly_auto_expand()
         if hasattr(self, "_edge_hide_timer"):
             self._edge_hide_timer.stop()
         if self._edge_collapsed:
@@ -2660,6 +2901,7 @@ class FloatingTickerWindow(QWidget):
         if (
             hasattr(self, "_edge_hide_timer")
             and bool(self.cfg.get("edge_auto_hide", True))
+            and not bool(self.cfg.get("always_on_top", True))
             and self._docked_edge
             and not self._edge_collapsed
         ):
@@ -2681,6 +2923,7 @@ class FloatingTickerWindow(QWidget):
         super().wheelEvent(event)
 
     def mousePressEvent(self, event) -> None:  # noqa: N802
+        self._cancel_anomaly_auto_expand()
         if self._edge_collapsed:
             self._expand_from_edge(animate=True)
             event.accept()
@@ -2740,6 +2983,7 @@ class FloatingTickerWindow(QWidget):
             self._edge_hide_timer.stop()
         if hasattr(self, "_edge_cursor_poll"):
             self._edge_cursor_poll.stop()
+        self._cancel_anomaly_auto_expand(clear_pending=True)
         if hasattr(self, "_hotkey_filter"):
             self._hotkey_filter.unregister_all()
         if self._worker is not None and self._worker.isRunning():

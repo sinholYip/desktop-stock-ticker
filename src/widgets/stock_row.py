@@ -1,7 +1,24 @@
 from __future__ import annotations
 
-from PySide6.QtCore import QEvent, QPoint, Qt, Signal
-from PySide6.QtGui import QAction, QFont, QFontMetrics
+from PySide6.QtCore import (
+    QEasingCurve,
+    QEvent,
+    QPoint,
+    QRectF,
+    Qt,
+    QVariantAnimation,
+    Signal,
+)
+from PySide6.QtGui import (
+    QAction,
+    QColor,
+    QFont,
+    QFontMetrics,
+    QLinearGradient,
+    QPainter,
+    QPainterPath,
+    QPen,
+)
 from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
@@ -24,6 +41,118 @@ MARKET_BADGE_COLORS = {
     "美": ("#E4E4E7", "rgba(255, 255, 255, 0.16)"),
     "指": ("#E4E4E7", "rgba(255, 255, 255, 0.16)"),
 }
+
+
+class _AnomalySweepOverlay(QWidget):
+    """异动扫光覆盖层：无焦点、鼠标穿透，仅在触发异动时显示，静止零开销"""
+
+    COLOR_RED = QColor("#FF2E43")
+    COLOR_GREEN = QColor("#00E07A")
+
+    def __init__(self, parent: QWidget) -> None:
+        super().__init__(parent)
+        self._progress: float = 0.0
+        self._base_color: QColor = QColor(self.COLOR_RED)
+        self._bright_color: QColor = QColor("#FF6B78")
+        self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WA_NoSystemBackground, True)
+        self.hide()
+
+        self._anim = QVariantAnimation(self)
+        self._anim.setDuration(1100)
+        self._anim.setStartValue(0.0)
+        self._anim.setEndValue(1.0)
+        self._anim.setEasingCurve(QEasingCurve.Linear)
+        self._anim.valueChanged.connect(self._on_anim_value)
+        self._anim.finished.connect(self._on_anim_finished)
+
+    def start(self, is_red: bool) -> None:
+        self._base_color = QColor(self.COLOR_RED if is_red else self.COLOR_GREEN)
+        self._bright_color = QColor("#FF6B78" if is_red else "#4DFFB0")
+        self._anim.stop()
+        self._progress = 0.0
+        parent = self.parentWidget()
+        if parent is not None:
+            self.setGeometry(parent.rect())
+        self.show()
+        self.raise_()
+        self._anim.start()
+
+    def stop(self) -> None:
+        if self._anim.state() == QVariantAnimation.Running:
+            self._anim.stop()
+        if self.isVisible():
+            self.hide()
+        self._progress = 0.0
+
+    def _on_anim_value(self, val) -> None:
+        self._progress = float(val)
+        self.update()
+
+    def _on_anim_finished(self) -> None:
+        self._progress = 0.0
+        self.hide()
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        w, h = float(self.width()), float(self.height())
+        if w <= 2.0 or h <= 2.0:
+            return
+        t = max(0.0, min(1.0, self._progress))
+        if t <= 0.0 or t >= 1.0:
+            return
+
+        # 柔和底色微光与边框脉冲：快速亮起，饱满停留后优雅消退
+        if t < 0.12:
+            env = t / 0.12
+        else:
+            env = max(0.0, 1.0 - (t - 0.12) / 0.88) ** 1.15
+
+        rect = QRectF(0.7, 0.7, w - 1.4, h - 1.4)
+        clip = QPainterPath()
+        clip.addRoundedRect(rect, 6.0, 6.0)
+
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        p.setClipPath(clip)
+
+        # 1. 全行饱满底色泛光（余光也能秒定位红/绿异动标的）
+        wash = QColor(self._base_color)
+        wash.setAlpha(int(round(78 * env)))
+        p.fillRect(rect, wash)
+
+        # 2. 高饱和斜向扫光光带：左 -> 右强烈划过整个标的区域
+        sweep_t = min(1.0, t / 0.92)
+        eased_x = 1.0 - (1.0 - sweep_t) ** 1.65
+        band_w = max(66.0, w * 0.48)
+        center_x = -band_w * 0.55 + (w + band_w * 1.1) * eased_x
+        skew = h * 0.48
+        beam_fade = 1.0 if t < 0.78 else max(0.0, (1.0 - t) / 0.22)
+
+        grad = QLinearGradient(center_x - band_w * 0.5, 0.0, center_x + band_w * 0.5, skew)
+        c_edge = QColor(self._base_color)
+        c_edge.setAlpha(0)
+        c_mid = QColor(self._base_color)
+        c_mid.setAlpha(int(round(112 * beam_fade)))
+        c_core = QColor(self._bright_color)
+        c_core.setAlpha(int(round(178 * beam_fade)))
+        grad.setColorAt(0.00, c_edge)
+        grad.setColorAt(0.24, c_mid)
+        grad.setColorAt(0.46, c_core)
+        grad.setColorAt(0.50, c_core)
+        grad.setColorAt(0.54, c_core)
+        grad.setColorAt(0.76, c_mid)
+        grad.setColorAt(1.00, c_edge)
+        p.fillRect(rect, grad)
+
+        # 3. 醒目红/绿霓虹描边强化视觉边界
+        p.setClipping(False)
+        border = QColor(self._base_color)
+        border.setAlpha(int(round(225 * env)))
+        p.setPen(QPen(border, 1.4))
+        p.setBrush(Qt.NoBrush)
+        p.drawPath(clip)
+        p.end()
 
 
 class StockRowWidget(QWidget):
@@ -154,6 +283,7 @@ class StockRowWidget(QWidget):
         self.btn_delete.clicked.connect(lambda: self.remove_requested.emit(self.secid))
         self.btn_delete.hide()
 
+        self._sweep_overlay = _AnomalySweepOverlay(self)
         self._apply_row_stylesheet(dragging=False)
 
     def _apply_delete_btn_style(self, font_px: int = 10) -> None:
@@ -201,10 +331,22 @@ class StockRowWidget(QWidget):
                 """
             )
 
+    def trigger_anomaly_sweep(self, direction: str) -> None:
+        """触发单行异动扫光动效：direction 为 'up' 或 'down'（颜色跟随红涨绿跌设置）"""
+        if self._is_dragging or direction not in ("up", "down"):
+            return
+        is_up = direction == "up"
+        is_red = is_up if self._red_up else (not is_up)
+        self._sweep_overlay.start(is_red=is_red)
+
+    def stop_anomaly_sweep(self) -> None:
+        self._sweep_overlay.stop()
+
     def set_dragging(self, active: bool) -> None:
         self._is_dragging = active
         self._apply_row_stylesheet(dragging=active)
         if active:
+            self._sweep_overlay.stop()
             self.sparkline.clear_hover()
             self.btn_delete.hide()
             self.setCursor(Qt.ClosedHandCursor)
@@ -331,6 +473,8 @@ class StockRowWidget(QWidget):
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
         self._position_delete_button()
+        if hasattr(self, "_sweep_overlay"):
+            self._sweep_overlay.setGeometry(self.rect())
 
     def leaveEvent(self, event) -> None:  # noqa: N802
         self.btn_delete.hide()
