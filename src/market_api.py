@@ -42,6 +42,14 @@ THS_HEADERS = {
     "Connection": "keep-alive",
 }
 
+SINA_HEADERS = {
+    "User-Agent": HEADERS["User-Agent"],
+    "Referer": "https://finance.sina.com.cn/",
+    "Accept": "*/*",
+    "Accept-Encoding": "gzip",
+    "Connection": "keep-alive",
+}
+
 SEARCH_TOKEN = "D43BF722C8E33BDC906FB84D85E326E8"
 SSE_SECID = "1.000001"
 
@@ -49,6 +57,7 @@ _THS_BOARD_CACHE: list[tuple[str, str, str, str]] = []  # (code, name, kind, ini
 _THS_BOARD_LOCK = threading.Lock()
 _THS_GN_CODE_MAP: dict[str, str] = {}  # 30xxxx -> 88xxxx
 _RESOLVED_TCODE_MAP: dict[str, str] = {}  # secid -> confirmed tencent code
+_MINUTE_API_FAIL_UNTIL: float = 0.0  # minute/query 出现 501/5xx 时的短暂冷却截止时间
 
 # 复用常驻线程池，避免每 5 秒反复创建/销毁线程
 _FETCH_POOL: ThreadPoolExecutor | None = None
@@ -394,16 +403,36 @@ class SearchResult:
     type_name: str
 
 
-def infer_market_tag(secid: str, type_name: str = "") -> str:
+_CN_SH_ETF_PREFIXES = ("50", "51", "56", "58")
+_CN_SZ_ETF_PREFIXES = ("159", "16")
+
+
+def _is_cn_etf_or_fund(secid: str, name: str = "", type_name: str = "") -> bool:
+    """识别场内 ETF/LOF（含跨境 QDII ETF，如 513130/513050 等常被上游标成沪A的品种）。"""
+    up_name = (name or "").upper()
+    up_type = (type_name or "").upper()
+    if "ETF" in up_name or "LOF" in up_name or "ETF" in up_type or "LOF" in up_type or "基金" in (type_name or ""):
+        return True
+    if "." in secid:
+        mkt, code = secid.split(".", 1)
+        if len(code) == 6 and code.isdigit():
+            if mkt == "1" and code.startswith(_CN_SH_ETF_PREFIXES):
+                return True
+            if mkt == "0" and code.startswith(_CN_SZ_ETF_PREFIXES):
+                return True
+    return False
+
+
+def infer_market_tag(secid: str, type_name: str = "", name: str = "") -> str:
     if secid.startswith("ths.") or secid.startswith("ths_gn.") or "板" in type_name:
         return "板"
     if "港" in type_name:
         return "港"
     if "美" in type_name or "粉单" in type_name:
         return "美"
-    if "指数" in type_name:
+    if "指数" in type_name or secid.startswith(("2.", "100.", "124.")):
         return "指"
-    if "ETF" in type_name.upper() or "基金" in type_name:
+    if _is_cn_etf_or_fund(secid, name, type_name):
         return "基"
     prefix = secid.split(".")[0] if "." in secid else ""
     if prefix in ("116", "128"):
@@ -413,17 +442,47 @@ def infer_market_tag(secid: str, type_name: str = "") -> str:
     return "A"
 
 
+_BSE_CODE_PREFIXES = ("43", "83", "87", "88", "89", "92")
+
+_GLOBAL_INDEX_TCODE_MAP: dict[str, tuple[str, bool]] = {
+    "100.HSI": ("hkHSI", False),
+    "116.HSI": ("hkHSI", False),
+    "124.HSTECH": ("hkHSTECH", False),
+    "100.HSTECH": ("hkHSTECH", False),
+    "116.HSTECH": ("hkHSTECH", False),
+    "100.HSCEI": ("hkHSCEI", False),
+    "116.HSCEI": ("hkHSCEI", False),
+    "100.NDX": ("us.NDX", True),
+    "105.NDX": ("us.NDX", True),
+    "100.SPX": ("us.INX", True),
+    "105.SPX": ("us.INX", True),
+    "105.INX": ("us.INX", True),
+    "100.DJIA": ("us.DJI", True),
+    "105.DJI": ("us.DJI", True),
+    "100.IXIC": ("us.IXIC", True),
+    "105.IXIC": ("us.IXIC", True),
+}
+
+
+def _is_bse_code(code: str) -> bool:
+    return len(code) == 6 and code.isdigit() and code.startswith(_BSE_CODE_PREFIXES)
+
+
 def _secid_to_tencent(secid: str) -> tuple[str, bool]:
     """返回 (tencent_code, is_us)"""
     if secid in _RESOLVED_TCODE_MAP:
         tcode = _RESOLVED_TCODE_MAP[secid]
         return tcode, tcode.startswith("us")
+    if secid in _GLOBAL_INDEX_TCODE_MAP:
+        return _GLOBAL_INDEX_TCODE_MAP[secid]
     if "." not in secid:
         return "", False
     mkt, code = secid.split(".", 1)
     if mkt == "1":
         return f"sh{code}", False
     if mkt == "0":
+        if _is_bse_code(code):
+            return f"bj{code}", False
         return f"sz{code}", False
     if mkt == "116":
         return f"hk{code}", False
@@ -436,16 +495,40 @@ def _secid_to_tencent(secid: str) -> tuple[str, bool]:
     return "", False
 
 
+def _secid_to_sina(secid: str) -> str:
+    """将东财/标准 secid 映射为新浪分时代码（支持中证指数 2.xxxxxx -> sixxxxxx、沪深北 A 股/ETF/指数）。"""
+    if "." not in secid:
+        return ""
+    mkt, code = secid.split(".", 1)
+    if not code:
+        return ""
+    if mkt == "2":
+        return f"si{code}"
+    if mkt == "1":
+        return f"sh{code}"
+    if mkt == "0":
+        if _is_bse_code(code):
+            return f"bj{code}"
+        return f"sz{code}"
+    return ""
+
+
 _INDEX_SECIDS = {
     "1.000001", "0.399001", "0.399006", "1.000300", "1.000016",
     "1.000688", "1.000905", "1.000852", "0.899050", "0.399005",
 }
+_GLOBAL_INDEX_CODES = {"HSI", "HSTECH", "HSCEI", "IXIC", "NDX", "SPX", "INX", "DJI", "DJIA"}
 
 
 def is_index_secid(secid: str, market: str = "", code: str = "") -> bool:
     if market == "指" or secid in _INDEX_SECIDS:
         return True
-    if secid.startswith("1.000") and len(code or secid.split(".")[-1]) == 6:
+    if secid.startswith(("2.", "100.", "124.")):
+        return True
+    c = (code or (secid.split(".")[-1] if "." in secid else secid)).upper()
+    if c in _GLOBAL_INDEX_CODES:
+        return True
+    if secid.startswith("1.000") and len(c) == 6:
         return True
     if secid.startswith("0.399"):
         return True
@@ -453,8 +536,8 @@ def is_index_secid(secid: str, market: str = "", code: str = "") -> bool:
 
 
 def _tcode_for_qt(tcode: str) -> str:
-    """qt.gtimg.cn 对美股要求去掉 .OQ/.N/.AM 后缀（如 usNVDA.OQ -> usNVDA）。"""
-    if tcode.startswith("us") and "." in tcode:
+    """qt.gtimg.cn 对美股个股要求去掉 .OQ/.N/.AM 后缀（如 usNVDA.OQ -> usNVDA），美股指数 us.IXIC 保留点号。"""
+    if tcode.startswith("us") and not tcode.startswith("us.") and "." in tcode:
         return tcode.split(".", 1)[0]
     return tcode
 
@@ -525,6 +608,7 @@ def _parse_tencent_day_payload(
     code: str,
     market: str,
     is_day_api: bool = True,
+    require_trends: bool = True,
 ) -> Optional[StockQuote]:
     node = (payload.get("data") or {}).get(tcode) or {}
     qt_list = (node.get("qt") or {}).get(tcode) or []
@@ -561,11 +645,17 @@ def _parse_tencent_day_payload(
     last_time = ""
     decimal = 2
 
+    trim_cn_post_close = market not in ("港", "美") and not tcode.startswith(("hk", "us"))
+
     for row in raw_data:
         parts = row.split()
         if len(parts) >= 2:
             try:
                 t_str = parts[0]
+                t_fmt = f"{t_str[:2]}:{t_str[2:]}" if len(t_str) == 4 else t_str
+                # 剔除 A 股/ETF 15:00 之后的盘后固定价格交易（15:06-15:30 均为重复收盘价死横线，避免与指数时间轴错位）
+                if trim_cn_post_close and len(t_fmt) == 5 and t_fmt > "15:00":
+                    continue
                 p_str = parts[1]
                 if "." in p_str and len(p_str.split(".")[1]) >= 3:
                     decimal = 3
@@ -577,7 +667,6 @@ def _parse_tencent_day_payload(
                     da = max(0.0, cum_a - prev_cum_amt)
                     prev_cum_vol = max(prev_cum_vol, cum_v)
                     prev_cum_amt = max(prev_cum_amt, cum_a)
-                    t_fmt = f"{t_str[:2]}:{t_str[2:]}" if len(t_str) == 4 else t_str
                     prices.append(p)
                     times.append(t_fmt)
                     volumes.append(dv)
@@ -588,6 +677,8 @@ def _parse_tencent_day_payload(
             except ValueError:
                 continue
 
+    if require_trends and not prices:
+        return None
     if not prices and qt_price <= 0:
         return None
 
@@ -639,27 +730,31 @@ def _fetch_tencent_ashare_hk(
     market: str,
     preloaded_payload: dict | None = None,
 ) -> Optional[StockQuote]:
+    global _MINUTE_API_FAIL_UNTIL
     if preloaded_payload is not None:
         parsed = _parse_tencent_day_payload(
-            preloaded_payload, secid, tcode, fallback_name, code, market, is_day_api=True
+            preloaded_payload, secid, tcode, fallback_name, code, market, is_day_api=True, require_trends=True
         )
         if parsed is not None:
             return parsed
 
-    # 优先用轻量单日分时 minute/query（体积小 5 倍），若无数据（休市/跨日）自动回退 5 日 day/query
-    urls = [
-        (f"https://web.ifzq.gtimg.cn/appstock/app/minute/query?code={tcode}", False),
-        (f"https://web.ifzq.gtimg.cn/appstock/app/day/query?code={tcode}", True),
-    ]
-    for url, is_day_api in urls:
+    # 优先用轻量单日分时 minute/query（体积小 5 倍），若无分时点或接口 501 冷却中直接走 5 日 day/query
+    urls: list[tuple[str, bool, int]] = []
+    if time.monotonic() >= _MINUTE_API_FAIL_UNTIL:
+        urls.append((f"https://web.ifzq.gtimg.cn/appstock/app/minute/query?code={tcode}", False, 1))
+    urls.append((f"https://web.ifzq.gtimg.cn/appstock/app/day/query?code={tcode}", True, 2))
+
+    for url, is_day_api, retries in urls:
         try:
-            payload = _http_get_json(url, timeout=5.0, retries=2)
+            payload = _http_get_json(url, timeout=5.0, retries=retries)
             parsed = _parse_tencent_day_payload(
-                payload, secid, tcode, fallback_name, code, market, is_day_api=is_day_api
+                payload, secid, tcode, fallback_name, code, market, is_day_api=is_day_api, require_trends=True
             )
             if parsed is not None:
                 return parsed
-        except Exception:
+        except Exception as exc:
+            if not is_day_api and any(tag in str(exc) for tag in ("HTTP 501", "HTTP 403", "HTTP 502", "HTTP 503")):
+                _MINUTE_API_FAIL_UNTIL = time.monotonic() + 300.0
             continue
     return None
 
@@ -672,10 +767,15 @@ def _fetch_tencent_us(
     market: str,
 ) -> Optional[StockQuote]:
     candidates = [tcode]
-    for suffix in (".OQ", ".N", ".AM"):
-        cand = f"us{code}{suffix}"
-        if cand not in candidates:
-            candidates.append(cand)
+    if not tcode.startswith("us."):
+        if code.upper() in _GLOBAL_INDEX_CODES:
+            idx_cand = f"us.{code.upper()}"
+            if idx_cand not in candidates:
+                candidates.insert(0, idx_cand)
+        for suffix in (".OQ", ".N", ".AM"):
+            cand = f"us{code}{suffix}"
+            if cand not in candidates:
+                candidates.append(cand)
 
     for cand in candidates:
         url = f"https://web.ifzq.gtimg.cn/appstock/app/dayus/query?code={urllib.parse.quote(cand)}"
@@ -813,16 +913,19 @@ def _fetch_eastmoney_trend(
         last_time = ""
         trade_date = ""
         running_sum = 0.0
+        trim_cn_post_close = market not in ("港", "美")
         for item in raw_trends:
             parts = item.split(",")
             if len(parts) >= 2:
                 try:
+                    t_hhmm = parts[0].split(" ")[-1][:5] if " " in parts[0] else parts[0][:5]
+                    if trim_cn_post_close and len(t_hhmm) == 5 and t_hhmm > "15:00":
+                        continue
                     p = float(parts[1])
                     if p > 0:
                         prices.append(p)
                         running_sum += p
                         last_time = parts[0]
-                        t_hhmm = parts[0].split(" ")[-1][:5] if " " in parts[0] else parts[0][:5]
                         times.append(t_hhmm)
                         if not trade_date and len(parts[0]) >= 10:
                             digits = "".join(ch for ch in parts[0][:10] if ch.isdigit())
@@ -1042,6 +1145,152 @@ def _fetch_ths_board_trend(
         return None
 
 
+def _fetch_sina_trend(
+    secid: str,
+    fallback_name: str,
+    code: str,
+    market: str,
+) -> Optional[StockQuote]:
+    """
+    通过新浪分时 + 实时快照获取当日分时趋势（覆盖中证系列指数如 2.932000 中证2000，
+    同时作为沪深北 A 股/ETF/指数在腾讯分时异常时的稳定兜底源）。
+    """
+    sina_sym = _secid_to_sina(secid)
+    if not sina_sym:
+        return None
+
+    min_url = f"https://cn.finance.sina.com.cn/minline/getMinlineData?symbol={urllib.parse.quote(sina_sym)}&version=7.11.0&dpc=1"
+    hq_url = f"https://hq.sinajs.cn/list={urllib.parse.quote(sina_sym)}"
+    try:
+        pool = _get_pool()
+        f_min = pool.submit(_http_get_json, min_url, SINA_HEADERS, 4.5, 1)
+        f_hq = pool.submit(_http_get_text, hq_url, SINA_HEADERS, "gbk", 4.0, 1)
+        payload = f_min.result()
+        try:
+            hq_raw = f_hq.result()
+        except Exception:
+            hq_raw = ""
+    except Exception:
+        return None
+
+    rows = ((payload.get("result") or {}).get("data")) or []
+    if not isinstance(rows, list) or not rows:
+        return None
+
+    hq_parts: list[str] = []
+    if hq_raw:
+        q1 = hq_raw.find('"')
+        q2 = hq_raw.rfind('"')
+        if q1 >= 0 and q2 > q1:
+            body = hq_raw[q1 + 1 : q2].strip()
+            if body:
+                hq_parts = body.split(",")
+
+    name = (hq_parts[0].strip() if len(hq_parts) > 0 and hq_parts[0].strip() else "") or fallback_name or code
+    pre_close = 0.0
+    hq_price = 0.0
+    hq_high = 0.0
+    hq_low = 0.0
+    hq_vol_lots = 0.0
+    hq_amount = 0.0
+    trade_date = ""
+
+    def _safe_float(val: str) -> float:
+        try:
+            return float(val) if val else 0.0
+        except ValueError:
+            return 0.0
+
+    if len(hq_parts) >= 10:
+        pre_close = _safe_float(hq_parts[2])
+        hq_price = _safe_float(hq_parts[3])
+        hq_high = _safe_float(hq_parts[4])
+        hq_low = _safe_float(hq_parts[5])
+        hq_vol_lots = _safe_float(hq_parts[8]) / 100.0
+        hq_amount = _safe_float(hq_parts[9])
+    if len(hq_parts) > 30 and hq_parts[30]:
+        digits = "".join(ch for ch in hq_parts[30] if ch.isdigit())
+        if len(digits) >= 8:
+            trade_date = digits[:8]
+
+    is_idx = is_index_secid(secid, market, code)
+    prices: list[float] = []
+    times: list[str] = []
+    raw_avgs: list[float] = []
+    volumes: list[float] = []
+    total_volume = 0.0
+    last_time = ""
+    decimal = 2
+    running_sum = 0.0
+
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        p_str = str(row.get("p") or "").strip()
+        p = _safe_float(p_str)
+        if p <= 0:
+            continue
+        if "." in p_str and len(p_str.split(".")[1]) >= 3 and p < 10:
+            decimal = 3
+        m_str = str(row.get("m") or "").strip()
+        t_fmt = m_str[:5] if len(m_str) >= 5 else m_str
+        # 剔除 15:00 之后的盘后定价平直尾段，保持全市场 A 股/ETF/指数时间轴严格对齐至 15:00
+        if len(t_fmt) == 5 and t_fmt > "15:00":
+            continue
+        v_lots = max(0.0, _safe_float(str(row.get("v") or ""))) / 100.0
+        prices.append(p)
+        times.append(t_fmt)
+        volumes.append(v_lots)
+        total_volume += v_lots
+        running_sum += p
+        last_time = t_fmt
+
+        avg_p = _safe_float(str(row.get("avg_p") or ""))
+        if not is_idx and 0.55 * p <= avg_p <= 1.85 * p:
+            raw_avgs.append(avg_p)
+        else:
+            raw_avgs.append(running_sum / len(prices))
+
+    if not prices:
+        return None
+
+    if pre_close <= 0:
+        pre_close = prices[0]
+    price = hq_price if hq_price > 0 else prices[-1]
+    prices[-1] = price
+    change = price - pre_close if pre_close > 0 else 0.0
+    change_pct = (change / pre_close * 100.0) if pre_close > 0 else 0.0
+    high_v = max(hq_high, max(prices)) if hq_high > 0 else max(prices)
+    low_v = min(hq_low, min(prices)) if hq_low > 0 else min(prices)
+
+    return StockQuote(
+        secid=secid,
+        code=code,
+        name=name,
+        market=market,
+        pre_close=pre_close,
+        price=price,
+        change=change,
+        change_pct=change_pct,
+        decimal=decimal,
+        trends=prices,
+        times=times,
+        avg_prices=raw_avgs,
+        volumes=volumes,
+        amounts=[],
+        total_volume=max(total_volume, hq_vol_lots),
+        total_amount=hq_amount,
+        last_minute_volume=volumes[-1] if volumes else 0.0,
+        last_minute_amount=0.0,
+        trends_total=max(241, len(prices)),
+        high=high_v,
+        low=low_v,
+        trade_date=trade_date,
+        last_time=last_time,
+        updated_at=datetime.now().strftime("%H:%M:%S"),
+    )
+
+
 def fetch_stock_trend(
     secid: str,
     fallback_name: str = "",
@@ -1080,6 +1329,10 @@ def fetch_stock_trend(
         )
         if quote is not None:
             return quote
+
+    sina_quote = _fetch_sina_trend(secid, fallback_name, code, market)
+    if sina_quote is not None:
+        return sina_quote
 
     em_quote = _fetch_eastmoney_trend(secid, fallback_name, code, market)
     if em_quote is not None:
@@ -1426,8 +1679,9 @@ def _parse_minute_amounts(payload: dict, tcode: str) -> tuple[str, list[str], li
 
 
 def _fetch_index_turnover_payload(tcode: str, prefer_minute: bool) -> tuple[dict, bool]:
-    """返回 (payload, is_day_api)。优先单日 minute/query，若无分时数据（如盘前/休市）自动回退 day/query。"""
-    if prefer_minute:
+    """返回 (payload, is_day_api)。优先单日 minute/query，若无分时数据（如盘前/休市/501冷却）自动回退 day/query。"""
+    global _MINUTE_API_FAIL_UNTIL
+    if prefer_minute and time.monotonic() >= _MINUTE_API_FAIL_UNTIL:
         try:
             pl = _http_get_json(
                 f"https://web.ifzq.gtimg.cn/appstock/app/minute/query?code={tcode}",
@@ -1437,8 +1691,9 @@ def _fetch_index_turnover_payload(tcode: str, prefer_minute: bool) -> tuple[dict
             _d, _ts, vals = _parse_minute_amounts(pl, tcode)
             if vals:
                 return pl, False
-        except Exception:
-            pass
+        except Exception as exc:
+            if any(tag in str(exc) for tag in ("HTTP 501", "HTTP 403", "HTTP 502", "HTTP 503")):
+                _MINUTE_API_FAIL_UNTIL = time.monotonic() + 300.0
     pl = _http_get_json(
         f"https://web.ifzq.gtimg.cn/appstock/app/day/query?code={tcode}",
         timeout=5.0,
@@ -1652,8 +1907,17 @@ def fetch_dashboard_data(
             parts = qt_map.get(qt_key)
             if parts and len(parts) > 4:
                 qt_date = _extract_qt_trade_date(parts)
-                # 跨日检测：若实时快照已进入新交易日，立即放弃旧缓存改走全量分时，防止昨日高点/成交额带入今天
+                qt_hhmm, _ = _extract_qt_hms(parts)
+                is_cn_hk_preopen = (
+                    qt_key.startswith(("sh", "sz", "bj", "hk"))
+                    and bool(qt_hhmm)
+                    and qt_hhmm < "09:30"
+                )
+                # 跨日检测：仅在正式开盘(>=09:30)或美股跨日时走全量分时，避免 09:25-09:29 集合竞价阶段每 5 秒反复重拉昨日分时
                 if qt_date and prev.trade_date and qt_date != prev.trade_date:
+                    if is_cn_hk_preopen:
+                        results[secid] = prev
+                        continue
                     rollover_futs[
                         pool.submit(
                             fetch_stock_trend,
@@ -1735,15 +1999,27 @@ def fetch_dashboard_data(
         if fetch_turnover:
             sh_qt = qt_map.get("sh000001")
             sh_qt_date = _extract_qt_trade_date(sh_qt)
+            sh_qt_hhmm, _ = _extract_qt_hms(sh_qt)
+            sh_preopen = bool(sh_qt_hhmm) and sh_qt_hhmm < "09:30"
             turnover_rolled_over = (
                 need_turnover_fast
                 and cached_turnover is not None
                 and bool(sh_qt_date)
                 and bool(cached_turnover.trade_date)
                 and sh_qt_date != cached_turnover.trade_date
+                and not sh_preopen
             )
             if turnover_rolled_over:
                 turnover_res = fetch_market_turnover()
+            elif (
+                need_turnover_fast
+                and cached_turnover is not None
+                and sh_preopen
+                and bool(sh_qt_date)
+                and bool(cached_turnover.trade_date)
+                and sh_qt_date != cached_turnover.trade_date
+            ):
+                turnover_res = cached_turnover
             elif need_turnover_fast and cached_turnover is not None:
                 sh_rt = _extract_qt_amount_yuan(sh_qt, "sh000001")
                 sz_rt = _extract_qt_amount_yuan(qt_map.get("sz399001"), "sz399001")
@@ -1922,16 +2198,18 @@ def _fetch_tencent_smartbox(kw: str) -> list[tuple[SearchResult, str]]:
 
         if mkt_raw == "sh":
             secid = f"1.{code}"
-            if kind_raw in ("ETF", "LOF", "JJ"):
-                market, type_name = "基", kind_raw
+            if kind_raw in ("ETF", "LOF", "JJ") or _is_cn_etf_or_fund(secid, name):
+                market = "基"
+                type_name = "ETF" if ("ETF" in name.upper() or kind_raw == "ETF") else ("LOF" if "LOF" in name.upper() else "基金")
             elif kind_raw == "ZS":
                 market, type_name = "指", "指数"
             else:
                 market, type_name = "A", "沪A"
         elif mkt_raw == "sz":
             secid = f"0.{code}"
-            if kind_raw in ("ETF", "LOF", "JJ"):
-                market, type_name = "基", kind_raw
+            if kind_raw in ("ETF", "LOF", "JJ") or _is_cn_etf_or_fund(secid, name):
+                market = "基"
+                type_name = "ETF" if ("ETF" in name.upper() or kind_raw == "ETF") else ("LOF" if "LOF" in name.upper() else "基金")
             elif kind_raw == "ZS":
                 market, type_name = "指", "指数"
             else:
@@ -2088,11 +2366,16 @@ def search_stocks(keyword: str, limit: int = 15) -> list[SearchResult]:
                 continue
         if "债" in type_name or "回购" in type_name:
             continue
+        # 过滤无实时分时数据源的场外基金（如 150.xxxxxx）及不支持市场代码，避免添加后永久空白
+        tcode_chk, _ = _secid_to_tencent(quote_id)
+        if not tcode_chk and not _secid_to_sina(quote_id):
+            continue
+        em_name = row.get("Name") or ""
         res = SearchResult(
             secid=quote_id,
             code=row.get("Code") or "",
-            name=row.get("Name") or "",
-            market=infer_market_tag(quote_id, type_name),
+            name=em_name,
+            market=infer_market_tag(quote_id, type_name, em_name),
             type_name=type_name or classify,
         )
         _add_candidate(res, py=(row.get("PinYin") or ""), source_rank=2)

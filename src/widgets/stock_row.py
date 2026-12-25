@@ -689,3 +689,6 @@ class StockRowWidget(QWidget):
         menu.addAction(act_remove)
         menu.exec(self.mapToGlobal(pos))
         menu.deleteLater()
+        win = self.window()
+        if hasattr(win, "_sync_hover_and_edge_after_popup"):
+            win._sync_hover_and_edge_after_popup()

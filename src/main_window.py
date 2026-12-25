@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ctypes
+import math
 import sys
 import time
 from datetime import datetime
@@ -51,9 +52,11 @@ from PySide6.QtWidgets import (
 from config import (
     DEFAULT_HOTKEYS,
     get_active_group,
+    is_autostart_enabled,
     load_config,
     new_group_id,
     save_config,
+    set_autostart_enabled,
     sync_active_stocks,
 )
 from market_api import (
@@ -69,6 +72,7 @@ from widgets.sparkline import SparklineWidget
 from widgets.stock_row import StockRowWidget
 
 _PIN_ICON_CACHE: dict[tuple[bool, bool], QIcon] = {}
+_GEAR_ICON_CACHE: dict[bool, QIcon] = {}
 
 
 class QuoteFetchWorker(QThread):
@@ -172,6 +176,55 @@ def create_pin_icon(pinned: bool, muted: bool = False) -> QIcon:
     p.end()
     icon = QIcon(pix)
     _PIN_ICON_CACHE[key] = icon
+    return icon
+
+
+def create_gear_icon(muted: bool = False) -> QIcon:
+    """绘制黑白暗色系清晰抗锯齿齿轮设置图标（按静音/悬停态缓存）"""
+    cached = _GEAR_ICON_CACHE.get(muted)
+    if cached is not None:
+        return cached
+
+    pix = QPixmap(32, 32)
+    pix.fill(Qt.transparent)
+    p = QPainter(pix)
+    p.setRenderHint(QPainter.Antialiasing, True)
+
+    color = QColor(238, 238, 242, 62 if muted else 220)
+    p.translate(16.0, 16.0)
+
+    # 8 齿外轮廓 + 中央镂空圆环，小尺寸(11px/13px)下依然锐利清晰
+    gear_path = QPainterPath()
+    gear_path.setFillRule(Qt.OddEvenFill)
+    teeth = 8
+    r_outer = 11.4
+    r_root = 8.4
+    for i in range(teeth):
+        a0 = (2.0 * math.pi * i) / teeth
+        step = (2.0 * math.pi) / teeth
+        pts = [
+            (r_root, a0 - step * 0.30),
+            (r_outer, a0 - step * 0.16),
+            (r_outer, a0 + step * 0.16),
+            (r_root, a0 + step * 0.30),
+        ]
+        for j, (r, ang) in enumerate(pts):
+            x = r * math.cos(ang)
+            y = r * math.sin(ang)
+            if i == 0 and j == 0:
+                gear_path.moveTo(x, y)
+            else:
+                gear_path.lineTo(x, y)
+    gear_path.closeSubpath()
+    gear_path.addEllipse(QRectF(-4.1, -4.1, 8.2, 8.2))
+
+    p.setPen(Qt.NoPen)
+    p.setBrush(color)
+    p.drawPath(gear_path)
+    p.end()
+
+    icon = QIcon(pix)
+    _GEAR_ICON_CACHE[muted] = icon
     return icon
 
 
@@ -537,6 +590,7 @@ class FloatingTickerWindow(QWidget):
     CORNER_MARGIN = 11
     EDGE_SNAP_MARGIN = 14
     EDGE_STRIP_THICKNESS = 5
+    EDGE_HIDE_DELAY_MS = 150
     ANOMALY_RETRACT_DELAY_MS = 1220
     MIN_WIDTH = 165
     MAX_WIDTH = 680
@@ -552,6 +606,8 @@ class FloatingTickerWindow(QWidget):
         self._quote_cache: dict[str, StockQuote] = {}
         self._turnover_cache: MarketTurnover | None = None
         self._worker: QuoteFetchWorker | None = None
+        self._pending_refresh: bool = False
+        self._pending_force_full: bool = False
         self._tray_menu: QMenu | None = None
         self._hovered: bool = False
         self._modal_open: bool = False
@@ -612,7 +668,7 @@ class FloatingTickerWindow(QWidget):
         # 靠边自动隐藏：离开延时收起 + 收起后边缘鼠标接近检测 + 平滑几何动画
         self._edge_hide_timer = QTimer(self)
         self._edge_hide_timer.setSingleShot(True)
-        self._edge_hide_timer.setInterval(420)
+        self._edge_hide_timer.setInterval(self.EDGE_HIDE_DELAY_MS)
         self._edge_hide_timer.timeout.connect(self._try_collapse_to_edge)
 
         self._anomaly_retract_timer = QTimer(self)
@@ -624,7 +680,7 @@ class FloatingTickerWindow(QWidget):
         self._edge_cursor_poll.timeout.connect(self._poll_cursor_for_edge_expand)
 
         self._edge_anim = QVariantAnimation(self)
-        self._edge_anim.setDuration(105)
+        self._edge_anim.setDuration(85)
         self._edge_anim.setEasingCurve(QEasingCurve.OutCubic)
         self._edge_anim.valueChanged.connect(self._on_edge_anim_value)
         self._edge_anim.finished.connect(self._on_edge_anim_finished)
@@ -705,7 +761,12 @@ class FloatingTickerWindow(QWidget):
             "精", "切换「纯图模式（仅名称+走势图）」/「带价格模式」", self.toggle_minimal_mode
         )
         self.btn_refresh = self._make_icon_btn("↻", "立即刷新行情", lambda: self.refresh_quotes(force_full=True))
-        self.btn_menu = self._make_icon_btn("⋯", "更多设置", self._show_main_menu_from_button)
+        self.btn_menu = QPushButton("", self.header_bar)
+        self.btn_menu.setFixedSize(16, 16)
+        self.btn_menu.setIconSize(QSize(11, 11))
+        self.btn_menu.setToolTip("更多设置")
+        self.btn_menu.setCursor(Qt.PointingHandCursor)
+        self.btn_menu.clicked.connect(self._show_main_menu_from_button)
         self.btn_hide = self._make_icon_btn("—", "隐藏到托盘（Alt+Q 老板键）", self.hide)
 
         header_layout.addWidget(self.group_bar)
@@ -952,6 +1013,7 @@ class FloatingTickerWindow(QWidget):
         )
         for btn in (self.btn_add, self.btn_refresh, self.btn_menu, self.btn_hide):
             btn.setStyleSheet(btn_style)
+        self.btn_menu.setIcon(create_gear_icon(muted=muted))
         self._update_mode_button_style(muted=muted)
         self._update_pin_button_style(muted=muted)
 
@@ -1132,7 +1194,9 @@ class FloatingTickerWindow(QWidget):
         self.header_bar.setFixedHeight(header_h)
         for btn in (self.btn_pin, self.btn_add, self.btn_mode, self.btn_refresh, self.btn_menu, self.btn_hide):
             btn.setFixedSize(btn_sz, btn_sz)
-        self.btn_pin.setIconSize(QSize(13 if win_w >= 280 else 11, 13 if win_w >= 280 else 11))
+        icon_sz = QSize(13 if win_w >= 280 else 11, 13 if win_w >= 280 else 11)
+        self.btn_pin.setIconSize(icon_sz)
+        self.btn_menu.setIconSize(icon_sz)
 
         # 按窗口宽度柔和自适应行高与底部栏高度（拉高窗口只增加可容纳条数，不会拉散行间距！）
         base_w = 200.0 if bool(self.cfg.get("minimal_mode", True)) else 252.0
@@ -1424,6 +1488,7 @@ class FloatingTickerWindow(QWidget):
                 self._register_hotkeys(saved_before)
         finally:
             self._modal_open = False
+            self._sync_hover_and_edge_after_popup()
 
     def _on_tray_activated(self, reason) -> None:
         if reason in (QSystemTrayIcon.Trigger, QSystemTrayIcon.DoubleClick):
@@ -1678,6 +1743,13 @@ class FloatingTickerWindow(QWidget):
         act_hotkeys.triggered.connect(self.open_hotkey_dialog)
         menu.addAction(act_hotkeys)
 
+        if sys.platform == "win32":
+            act_autostart = QAction("开机自动启动", menu)
+            act_autostart.setCheckable(True)
+            act_autostart.setChecked(is_autostart_enabled())
+            act_autostart.triggered.connect(self.toggle_autostart)
+            menu.addAction(act_autostart)
+
         menu.addSeparator()
 
         act_quit = QAction("退出看盘小助手", menu)
@@ -1691,6 +1763,19 @@ class FloatingTickerWindow(QWidget):
         pos = self.btn_menu.mapToGlobal(QPoint(0, self.btn_menu.height() + 4))
         menu.exec(pos)
         menu.deleteLater()
+        self._sync_tray_menu()
+        self._sync_hover_and_edge_after_popup()
+
+    def toggle_autostart(self) -> None:
+        target = not is_autostart_enabled()
+        ok = set_autostart_enabled(target)
+        if not ok and hasattr(self, "tray_icon"):
+            self.tray_icon.showMessage(
+                "看盘小助手",
+                "修改开机自启动失败，请检查系统权限或安全软件拦截。",
+                QSystemTrayIcon.Warning,
+                2500,
+            )
         self._sync_tray_menu()
 
     def _sync_tray_menu(self) -> None:
@@ -1942,6 +2027,7 @@ class FloatingTickerWindow(QWidget):
 
         menu.exec(global_pos)
         menu.deleteLater()
+        self._sync_hover_and_edge_after_popup()
 
     def _create_new_group(self) -> None:
         self._modal_open = True
@@ -1957,6 +2043,7 @@ class FloatingTickerWindow(QWidget):
                 self._switch_group(gid, manual=True)
         finally:
             self._modal_open = False
+            self._sync_hover_and_edge_after_popup()
 
     def _rename_group(self, group_id: str) -> None:
         target = next((g for g in self.cfg.get("groups", []) if g["id"] == group_id), None)
@@ -1976,6 +2063,7 @@ class FloatingTickerWindow(QWidget):
                 self._sync_tray_menu()
         finally:
             self._modal_open = False
+            self._sync_hover_and_edge_after_popup()
 
     def _set_group_schedule(self, group_id: str, schedule: str) -> None:
         for g in self.cfg.get("groups", []):
@@ -2092,7 +2180,7 @@ class FloatingTickerWindow(QWidget):
             return False
         if QApplication.activePopupWidget() is not None:
             return False
-        if self.frameGeometry().adjusted(-6, -6, 6, 6).contains(QCursor.pos()):
+        if self.frameGeometry().adjusted(-4, -4, 4, 4).contains(QCursor.pos()):
             return False
         return True
 
@@ -2101,8 +2189,8 @@ class FloatingTickerWindow(QWidget):
             return
         now = time.monotonic()
         if now < self._expand_grace_until and not self._edge_collapsed and self._docked_edge:
-            remain_ms = int((self._expand_grace_until - now) * 1000) + 120
-            self._edge_hide_timer.start(max(120, remain_ms))
+            remain_ms = int((self._expand_grace_until - now) * 1000) + 30
+            self._edge_hide_timer.start(max(50, remain_ms))
             return
         if not self._can_edge_collapse():
             return
@@ -2155,7 +2243,7 @@ class FloatingTickerWindow(QWidget):
                 target.moveTop(max(avail.top(), min(target.top(), avail.bottom() - target.height())))
 
         self._edge_collapsed = False
-        self._expand_grace_until = time.monotonic() + 0.65
+        self._expand_grace_until = time.monotonic() + 0.25
 
         # 动画期间保持 card 隐藏、edge_strip 过渡伸展，彻底避免 Qt 子布局最小宽度把窗口挤出屏幕
         if animate:
@@ -2390,9 +2478,9 @@ class FloatingTickerWindow(QWidget):
             and bool(self.cfg.get("edge_auto_hide", True))
             and self._docked_edge
             and not self._edge_collapsed
-            and not self.frameGeometry().adjusted(-6, -6, 6, 6).contains(QCursor.pos())
+            and not self.frameGeometry().adjusted(-4, -4, 4, 4).contains(QCursor.pos())
         ):
-            self._edge_hide_timer.start()
+            self._edge_hide_timer.start(self.EDGE_HIDE_DELAY_MS)
 
     def _apply_sse_label_colors(self, amt_color: str, pred_color: str, diff_color: str | None = None) -> None:
         prev_amt, prev_pred, prev_diff = self._last_sse_colors
@@ -2540,6 +2628,7 @@ class FloatingTickerWindow(QWidget):
             self._modal_open = False
             self._rebuild_group_tabs()
             self._sync_tray_menu()
+            self._sync_hover_and_edge_after_popup()
 
     def _on_stock_added(self, stock_info: dict) -> None:
         stocks = get_active_group(self.cfg)["stocks"]
@@ -2551,7 +2640,8 @@ class FloatingTickerWindow(QWidget):
         self._rebuild_rows(preserve_height=self._manual_height)
         self._rebuild_group_tabs()
         self._restart_timer()
-        self.refresh_quotes(force_full=True)
+        # 已有缓存时走增量刷新（自动并发拉取新增标的完整分时，不重刷已有标的，速度更快）
+        self.refresh_quotes(force_full=(self._last_full_refresh_ts <= 0))
 
     def _move_row_in_layout(self, from_idx: int, to_idx: int) -> None:
         if from_idx == to_idx:
@@ -2670,8 +2760,6 @@ class FloatingTickerWindow(QWidget):
         now = time.monotonic()
         if self._last_full_refresh_ts <= 0:
             return True
-        if any(s["secid"] not in self._quote_cache for s in stocks):
-            return True
         if fetch_turnover and (self._turnover_cache is None or not self._turnover_cache.today_cum):
             return True
         elapsed = now - self._last_full_refresh_ts
@@ -2688,6 +2776,9 @@ class FloatingTickerWindow(QWidget):
         if not stocks and not fetch_turnover:
             return
         if self._worker is not None and self._worker.isRunning():
+            # 若后台正在刷新（例如用户连续添加多个标的或切换分组），排队等待完成后立即补刷，绝不静默丢弃
+            self._pending_refresh = True
+            self._pending_force_full = self._pending_force_full or force_full
             return
         full_trend = force_full or self._should_full_trend_refresh(stocks, fetch_turnover)
         worker = QuoteFetchWorker(
@@ -2907,6 +2998,16 @@ class FloatingTickerWindow(QWidget):
             sweep_dir: str | None = None
             if not quote.error:
                 prev_quote = self._quote_cache.get(secid)
+                if (
+                    not quote.trends
+                    and prev_quote is not None
+                    and prev_quote.trends
+                    and (not quote.trade_date or not prev_quote.trade_date or quote.trade_date == prev_quote.trade_date)
+                ):
+                    quote.trends = list(prev_quote.trends)
+                    quote.times = list(prev_quote.times)
+                    quote.avg_prices = list(prev_quote.avg_prices)
+                    quote.volumes = list(prev_quote.volumes)
                 sweep_dir = self._detect_price_anomaly(secid, quote, prev_quote)
                 self._quote_cache[secid] = quote
                 for item in self.cfg.get("stocks", []):
@@ -2931,6 +3032,11 @@ class FloatingTickerWindow(QWidget):
         if self._worker is not None:
             self._worker.deleteLater()
             self._worker = None
+        if self._pending_refresh and self.isVisible():
+            pending_full = self._pending_force_full
+            self._pending_refresh = False
+            self._pending_force_full = False
+            self.refresh_quotes(force_full=pending_full)
 
     # ---- 8 方向自由缩放边框 + 拖拽移动 + 响应式 resizeEvent ----
 
@@ -3083,6 +3189,33 @@ class FloatingTickerWindow(QWidget):
                 self._update_sse_bar(self._turnover_cache)
         super().enterEvent(event)
 
+    def _sync_hover_and_edge_after_popup(self) -> None:
+        """菜单或弹窗关闭后同步鼠标真实位置：若光标已离开窗口，立即恢复顶栏静默态并触发贴边收起。"""
+        if not self.isVisible() or self._edge_collapsed or self._edge_animating:
+            return
+        if self._modal_open or QApplication.activePopupWidget() is not None:
+            return
+        if self.frameGeometry().adjusted(-4, -4, 4, 4).contains(QCursor.pos()):
+            if not self._hovered:
+                self._hovered = True
+                self._set_toolbar_muted(False)
+            return
+        self._hovered = False
+        self._set_toolbar_muted(True)
+        if bool(self.cfg.get("stealth_color", False)):
+            self._apply_row_styles()
+            if self._turnover_cache is not None:
+                self._update_sse_bar(self._turnover_cache)
+        if not self._resizing_edges:
+            self.unsetCursor()
+        if (
+            hasattr(self, "_edge_hide_timer")
+            and bool(self.cfg.get("edge_auto_hide", True))
+            and not bool(self.cfg.get("always_on_top", True))
+            and self._docked_edge
+        ):
+            self._edge_hide_timer.start(self.EDGE_HIDE_DELAY_MS)
+
     def leaveEvent(self, event) -> None:  # noqa: N802
         self._hovered = False
         self._set_toolbar_muted(True)
@@ -3099,7 +3232,7 @@ class FloatingTickerWindow(QWidget):
             and self._docked_edge
             and not self._edge_collapsed
         ):
-            self._edge_hide_timer.start()
+            self._edge_hide_timer.start(self.EDGE_HIDE_DELAY_MS)
         super().leaveEvent(event)
 
     def wheelEvent(self, event) -> None:  # noqa: N802
@@ -3137,6 +3270,7 @@ class FloatingTickerWindow(QWidget):
             menu.exec(QCursor.pos())
             menu.deleteLater()
             self._sync_tray_menu()
+            self._sync_hover_and_edge_after_popup()
             event.accept()
 
     def mouseMoveEvent(self, event) -> None:  # noqa: N802

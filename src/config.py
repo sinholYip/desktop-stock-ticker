@@ -106,6 +106,26 @@ def new_group_id() -> str:
     return f"g_{uuid.uuid4().hex[:6]}"
 
 
+def _normalize_stock_markets(stocks: list[dict[str, Any]]) -> None:
+    """修正历史配置中被误标为 A 股的场内 ETF/LOF（如 513130 恒生科技ETF）。"""
+    for item in stocks:
+        if not isinstance(item, dict):
+            continue
+        if item.get("market") != "A":
+            continue
+        name_up = str(item.get("name") or "").upper()
+        secid = str(item.get("secid") or "")
+        code = str(item.get("code") or "")
+        is_etf = (
+            "ETF" in name_up
+            or "LOF" in name_up
+            or (secid.startswith("1.") and len(code) == 6 and code.startswith(("50", "51", "56", "58")))
+            or (secid.startswith("0.") and len(code) == 6 and code.startswith(("159", "16")))
+        )
+        if is_etf:
+            item["market"] = "基"
+
+
 def ensure_groups(cfg: dict[str, Any], had_saved_groups: bool = True) -> None:
     """规范化分组数据，兼容旧版单列表 config.json 无损迁移。"""
     raw_groups = cfg.get("groups")
@@ -127,6 +147,7 @@ def ensure_groups(cfg: dict[str, Any], had_saved_groups: bool = True) -> None:
             stocks = g.get("stocks")
             if not isinstance(stocks, list):
                 stocks = []
+            _normalize_stock_markets(stocks)
             valid_groups.append(
                 {
                     "id": gid,
@@ -141,6 +162,7 @@ def ensure_groups(cfg: dict[str, Any], had_saved_groups: bool = True) -> None:
         legacy_stocks = cfg.get("stocks")
         if not isinstance(legacy_stocks, list):
             legacy_stocks = copy.deepcopy(DEFAULT_STOCKS)
+        _normalize_stock_markets(legacy_stocks)
         valid_groups = [
             {"id": "cn", "name": "A股", "schedule": "cn", "stocks": legacy_stocks},
             {"id": "us", "name": "美股", "schedule": "us", "stocks": []},
@@ -222,3 +244,54 @@ def save_config(cfg: dict[str, Any]) -> None:
                 tmp_path.unlink()
         except Exception:
             pass
+
+
+_AUTOSTART_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
+_AUTOSTART_REG_NAME = "KanpanHelper"
+
+
+def _autostart_command() -> str:
+    """生成与安装包一致的开机自启命令行（打包版指向 exe，源码版优先使用 pythonw.exe）。"""
+    if getattr(sys, "frozen", False):
+        return f'"{Path(sys.executable).resolve()}"'
+    py_exe = Path(sys.executable).resolve()
+    pyw_exe = py_exe.with_name("pythonw.exe")
+    runner = pyw_exe if pyw_exe.exists() else py_exe
+    app_script = Path(__file__).resolve().with_name("app.py")
+    return f'"{runner}" "{app_script}"'
+
+
+def is_autostart_enabled() -> bool:
+    if sys.platform != "win32":
+        return False
+    try:
+        import winreg
+
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _AUTOSTART_REG_PATH, 0, winreg.KEY_READ) as key:
+            val, _ = winreg.QueryValueEx(key, _AUTOSTART_REG_NAME)
+            return bool(str(val or "").strip())
+    except FileNotFoundError:
+        return False
+    except Exception:
+        return False
+
+
+def set_autostart_enabled(enabled: bool) -> bool:
+    if sys.platform != "win32":
+        return False
+    try:
+        import winreg
+
+        with winreg.CreateKeyEx(
+            winreg.HKEY_CURRENT_USER, _AUTOSTART_REG_PATH, 0, winreg.KEY_SET_VALUE
+        ) as key:
+            if enabled:
+                winreg.SetValueEx(key, _AUTOSTART_REG_NAME, 0, winreg.REG_SZ, _autostart_command())
+            else:
+                try:
+                    winreg.DeleteValue(key, _AUTOSTART_REG_NAME)
+                except FileNotFoundError:
+                    pass
+        return True
+    except Exception:
+        return False
