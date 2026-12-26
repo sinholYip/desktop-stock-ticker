@@ -33,14 +33,36 @@ def main() -> int:
         return 0
 
     from PySide6.QtCore import Qt
-    from PySide6.QtWidgets import QApplication
+    from PySide6.QtWidgets import QApplication, QProxyStyle, QStyle
 
     from main_window import FloatingTickerWindow
+
+    class _FastToolTipStyle(QProxyStyle):
+        def styleHint(self, hint, option=None, widget=None, returnData=None):
+            if hint == QStyle.SH_ToolTip_WakeUpDelay:
+                return 160
+            if hint == QStyle.SH_ToolTip_FallAsleepDelay:
+                return 800
+            return super().styleHint(hint, option, widget, returnData)
 
     QApplication.setHighDpiScaleFactorRoundingPolicy(
         Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
     )
     app = QApplication(sys.argv)
+    app.setStyle(_FastToolTipStyle(app.style()))
+    app.setStyleSheet(
+        """
+        QToolTip {
+            background-color: #18181D;
+            color: #F4F4F8;
+            border: 1px solid rgba(255, 255, 255, 0.22);
+            border-radius: 5px;
+            padding: 4px 8px;
+            font-family: 'Microsoft YaHei UI';
+            font-size: 11px;
+        }
+        """
+    )
     app.setQuitOnLastWindowClosed(False)
     app.setApplicationName(APP_WINDOW_TITLE)
 

@@ -80,7 +80,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "active_group_id": "cn",
     "auto_switch_group": True,  # 按交易时段自动切换分组（白天 A/港股，夜间美股）
     "opacity": 0.86,
-    "always_on_top": True,
+    "always_on_top": False,
     "click_through": False,
     "edge_auto_hide": True,  # 拖到屏幕左/右/上边缘自动吸附并缩成极细暗条
     "docked_edge": None,  # None | "left" | "right" | "top"

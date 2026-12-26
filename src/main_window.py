@@ -10,6 +10,7 @@ from PySide6.QtCore import (
     QEasingCurve,
     QEvent,
     QPoint,
+    QPointF,
     QRect,
     QRectF,
     QSize,
@@ -27,11 +28,13 @@ from PySide6.QtGui import (
     QFont,
     QFontMetrics,
     QIcon,
+    QIconEngine,
     QLinearGradient,
     QPainter,
     QPainterPath,
     QPen,
     QPixmap,
+    QPolygonF,
     QRadialGradient,
 )
 from PySide6.QtWidgets import (
@@ -45,6 +48,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSystemTrayIcon,
+    QToolTip,
     QVBoxLayout,
     QWidget,
 )
@@ -73,6 +77,10 @@ from widgets.stock_row import StockRowWidget
 
 _PIN_ICON_CACHE: dict[tuple[bool, bool], QIcon] = {}
 _GEAR_ICON_CACHE: dict[bool, QIcon] = {}
+_ADD_ICON_CACHE: dict[bool, QIcon] = {}
+_REFRESH_ICON_CACHE: dict[bool, QIcon] = {}
+_HIDE_ICON_CACHE: dict[bool, QIcon] = {}
+_CHEVRON_ICON_CACHE: dict[bool, QIcon] = {}
 
 
 class QuoteFetchWorker(QThread):
@@ -139,92 +147,227 @@ def create_tray_icon() -> QIcon:
     return QIcon(pix)
 
 
+class _ToolbarVectorIconEngine(QIconEngine):
+    """
+    顶栏按钮统一矢量图标引擎：
+    - 直接在目标物理像素矩形内以原生 DPI 绘制，消除固定位图缩放到 12px/14px 时的模糊发虚；
+    - 统一坐标系 [-10, +10]、统一安全边界 [-7.8, +7.8]、统一视觉重心 (0, 0) 与线宽规范；
+    - 自动响应悬停态（QIcon.Active 提亮至纯白）。
+    """
+
+    def __init__(self, kind: str, *, muted: bool = False, pinned: bool = False) -> None:
+        super().__init__()
+        self._kind = kind
+        self._muted = muted
+        self._pinned = pinned
+
+    def clone(self) -> QIconEngine:
+        return _ToolbarVectorIconEngine(self._kind, muted=self._muted, pinned=self._pinned)
+
+    def pixmap(self, size: QSize, mode: QIcon.Mode, state: QIcon.State) -> QPixmap:
+        w = max(1, size.width())
+        h = max(1, size.height())
+        pix = QPixmap(w, h)
+        pix.fill(Qt.transparent)
+        p = QPainter(pix)
+        self.paint(p, QRect(0, 0, w, h), mode, state)
+        p.end()
+        return pix
+
+    def _resolve_color(self, mode: QIcon.Mode) -> QColor:
+        active = mode == QIcon.Active
+        if self._kind == "pin":
+            if self._pinned:
+                if self._muted and not active:
+                    return QColor(240, 240, 246, 155)
+                return QColor(255, 255, 255, 255)
+            if self._muted and not active:
+                return QColor(228, 228, 234, 72)
+            return QColor(255, 255, 255, 255) if active else QColor(232, 232, 238, 212)
+        if self._muted and not active:
+            return QColor(238, 238, 244, 72)
+        return QColor(255, 255, 255, 255) if active else QColor(242, 242, 247, 236)
+
+    def paint(self, painter: QPainter, rect: QRect, mode: QIcon.Mode, state: QIcon.State) -> None:
+        if rect.isEmpty():
+            return
+        painter.save()
+        painter.setRenderHint(QPainter.Antialiasing, True)
+
+        side = float(min(rect.width(), rect.height()))
+        cx = rect.x() + rect.width() / 2.0
+        cy = rect.y() + rect.height() / 2.0
+        scale = side / 20.0
+        color = self._resolve_color(mode)
+
+        painter.translate(cx, cy)
+        painter.scale(scale, scale)
+
+        # 统一基础笔宽：在 12px/14px 逻辑尺寸下保证 >= 1.15px 实际线条粗细，锐利清晰不发虚
+        stroke = max(1.65, 1.35 / max(0.35, scale))
+
+        if self._kind == "pin":
+            self._paint_pin(painter, color, stroke)
+        elif self._kind == "add":
+            self._paint_add(painter, color, stroke)
+        elif self._kind == "refresh":
+            self._paint_refresh(painter, color, stroke)
+        elif self._kind == "gear":
+            self._paint_gear(painter, color)
+        elif self._kind == "hide":
+            self._paint_hide(painter, color, stroke)
+        elif self._kind == "chevron":
+            self._paint_chevron(painter, color, stroke)
+
+        painter.restore()
+
+    def _paint_pin(self, p: QPainter, color: QColor, stroke: float) -> None:
+        if not self._pinned:
+            p.rotate(40.0)
+        pen = QPen(color, stroke * 0.92, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+        p.setPen(pen)
+        head = QPolygonF(
+            [
+                QPointF(-3.4, -7.2),
+                QPointF(3.4, -7.2),
+                QPointF(2.8, -1.0),
+                QPointF(-2.8, -1.0),
+            ]
+        )
+        p.setBrush(color if self._pinned else Qt.NoBrush)
+        p.drawPolygon(head)
+        # 顶盖帽沿 + 托盘横梁 + 针尖（整体视觉重心落在 y ≈ 0）
+        p.drawLine(QPointF(-4.4, -7.2), QPointF(4.4, -7.2))
+        p.drawLine(QPointF(-5.6, -0.6), QPointF(5.6, -0.6))
+        p.drawLine(QPointF(0.0, -0.6), QPointF(0.0, 7.6))
+
+    def _paint_add(self, p: QPainter, color: QColor, stroke: float) -> None:
+        p.setPen(QPen(color, stroke * 1.08, Qt.SolidLine, Qt.RoundCap))
+        arm = 6.2
+        p.drawLine(QPointF(-arm, 0.0), QPointF(arm, 0.0))
+        p.drawLine(QPointF(0.0, -arm), QPointF(0.0, arm))
+
+    def _paint_refresh(self, p: QPainter, color: QColor, stroke: float) -> None:
+        r = 6.2
+        p.setPen(QPen(color, stroke * 0.96, Qt.SolidLine, Qt.RoundCap))
+        p.setBrush(Qt.NoBrush)
+        # 265° 顺时针圆弧：在右上留出清晰开口，让箭头轮廓在 12px 尺寸下也一眼可辨
+        p.drawArc(QRectF(-r, -r, 2.0 * r, 2.0 * r), int(325 * 16), int(-268 * 16))
+
+        # 57° 处顺时针锐利实心箭头
+        ang = math.radians(57.0)
+        tx, ty = math.sin(ang), math.cos(ang)
+        nx, ny = math.cos(ang), -math.sin(ang)
+        tip_x = r * nx + 2.4 * tx
+        tip_y = r * ny + 2.4 * ty
+        w1_x = tip_x - 5.2 * tx + 3.2 * nx
+        w1_y = tip_y - 5.2 * ty + 3.2 * ny
+        w2_x = tip_x - 5.2 * tx - 3.4 * nx
+        w2_y = tip_y - 5.2 * ty - 3.4 * ny
+        p.setPen(Qt.NoPen)
+        p.setBrush(color)
+        p.drawPolygon(QPolygonF([QPointF(tip_x, tip_y), QPointF(w1_x, w1_y), QPointF(w2_x, w2_y)]))
+
+    def _paint_gear(self, p: QPainter, color: QColor) -> None:
+        gear_path = QPainterPath()
+        gear_path.setFillRule(Qt.OddEvenFill)
+        teeth = 8
+        r_outer = 7.8
+        r_root = 5.6
+        step = (2.0 * math.pi) / teeth
+        for i in range(teeth):
+            a0 = step * i
+            pts = (
+                (r_root, a0 - step * 0.30),
+                (r_outer, a0 - step * 0.16),
+                (r_outer, a0 + step * 0.16),
+                (r_root, a0 + step * 0.30),
+            )
+            for j, (rad, ang) in enumerate(pts):
+                x = rad * math.cos(ang)
+                y = rad * math.sin(ang)
+                if i == 0 and j == 0:
+                    gear_path.moveTo(x, y)
+                else:
+                    gear_path.lineTo(x, y)
+        gear_path.closeSubpath()
+        gear_path.addEllipse(QRectF(-2.7, -2.7, 5.4, 5.4))
+        p.setPen(Qt.NoPen)
+        p.setBrush(color)
+        p.drawPath(gear_path)
+
+    def _paint_hide(self, p: QPainter, color: QColor, stroke: float) -> None:
+        p.setPen(QPen(color, stroke * 1.08, Qt.SolidLine, Qt.RoundCap))
+        p.drawLine(QPointF(-6.2, 0.0), QPointF(6.2, 0.0))
+
+    def _paint_chevron(self, p: QPainter, color: QColor, stroke: float) -> None:
+        p.setPen(QPen(color, stroke * 1.02, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        p.setBrush(Qt.NoBrush)
+        path = QPainterPath()
+        path.moveTo(-4.8, -2.0)
+        path.lineTo(0.0, 3.0)
+        path.lineTo(4.8, -2.0)
+        p.drawPath(path)
+
+
 def create_pin_icon(pinned: bool, muted: bool = False) -> QIcon:
-    """绘制黑白暗色系清晰抗锯齿图钉图标（已置顶为亮白竖钉，未置顶为低调灰斜钉），按状态缓存"""
+    """矢量图钉图标（已置顶为亮白竖钉，未置顶为清晰斜钉），按状态缓存"""
     key = (pinned, muted)
     cached = _PIN_ICON_CACHE.get(key)
     if cached is not None:
         return cached
-
-    pix = QPixmap(32, 32)
-    pix.fill(Qt.transparent)
-    p = QPainter(pix)
-    p.setRenderHint(QPainter.Antialiasing, True)
-
-    if pinned:
-        color = QColor("#F5F5F7") if not muted else QColor(235, 235, 240, 145)
-    else:
-        color = QColor(215, 215, 220, 175 if not muted else 58)
-
-    p.translate(16, 16)
-    if not pinned:
-        p.rotate(38)
-
-    pen = QPen(color, 2.2, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
-    p.setPen(pen)
-    p.setBrush(color if pinned else Qt.NoBrush)
-
-    p.drawLine(-5, -9, 5, -9)
-    p.drawLine(-4, -9, -4, -2)
-    p.drawLine(4, -9, 4, -2)
-    p.drawLine(-7, -1, 7, -1)
-    if pinned:
-        p.setPen(Qt.NoPen)
-        p.drawRect(-4, -9, 8, 8)
-        p.setPen(pen)
-    p.drawLine(0, -1, 0, 10)
-    p.end()
-    icon = QIcon(pix)
+    icon = QIcon(_ToolbarVectorIconEngine("pin", muted=muted, pinned=pinned))
     _PIN_ICON_CACHE[key] = icon
     return icon
 
 
 def create_gear_icon(muted: bool = False) -> QIcon:
-    """绘制黑白暗色系清晰抗锯齿齿轮设置图标（按静音/悬停态缓存）"""
+    """矢量齿轮设置图标（原生 DPI 锐利渲染，按状态缓存）"""
     cached = _GEAR_ICON_CACHE.get(muted)
     if cached is not None:
         return cached
-
-    pix = QPixmap(32, 32)
-    pix.fill(Qt.transparent)
-    p = QPainter(pix)
-    p.setRenderHint(QPainter.Antialiasing, True)
-
-    color = QColor(238, 238, 242, 62 if muted else 220)
-    p.translate(16.0, 16.0)
-
-    # 8 齿外轮廓 + 中央镂空圆环，小尺寸(11px/13px)下依然锐利清晰
-    gear_path = QPainterPath()
-    gear_path.setFillRule(Qt.OddEvenFill)
-    teeth = 8
-    r_outer = 11.4
-    r_root = 8.4
-    for i in range(teeth):
-        a0 = (2.0 * math.pi * i) / teeth
-        step = (2.0 * math.pi) / teeth
-        pts = [
-            (r_root, a0 - step * 0.30),
-            (r_outer, a0 - step * 0.16),
-            (r_outer, a0 + step * 0.16),
-            (r_root, a0 + step * 0.30),
-        ]
-        for j, (r, ang) in enumerate(pts):
-            x = r * math.cos(ang)
-            y = r * math.sin(ang)
-            if i == 0 and j == 0:
-                gear_path.moveTo(x, y)
-            else:
-                gear_path.lineTo(x, y)
-    gear_path.closeSubpath()
-    gear_path.addEllipse(QRectF(-4.1, -4.1, 8.2, 8.2))
-
-    p.setPen(Qt.NoPen)
-    p.setBrush(color)
-    p.drawPath(gear_path)
-    p.end()
-
-    icon = QIcon(pix)
+    icon = QIcon(_ToolbarVectorIconEngine("gear", muted=muted))
     _GEAR_ICON_CACHE[muted] = icon
+    return icon
+
+
+def create_add_icon(muted: bool = False) -> QIcon:
+    """矢量加号图标（几何严格居中，原生 DPI 锐利渲染）"""
+    cached = _ADD_ICON_CACHE.get(muted)
+    if cached is not None:
+        return cached
+    icon = QIcon(_ToolbarVectorIconEngine("add", muted=muted))
+    _ADD_ICON_CACHE[muted] = icon
+    return icon
+
+
+def create_refresh_icon(muted: bool = False) -> QIcon:
+    """矢量顺时针刷新图标（几何严格居中，原生 DPI 锐利渲染）"""
+    cached = _REFRESH_ICON_CACHE.get(muted)
+    if cached is not None:
+        return cached
+    icon = QIcon(_ToolbarVectorIconEngine("refresh", muted=muted))
+    _REFRESH_ICON_CACHE[muted] = icon
+    return icon
+
+
+def create_hide_icon(muted: bool = False) -> QIcon:
+    """矢量最小化横线图标（几何严格居中，原生 DPI 锐利渲染）"""
+    cached = _HIDE_ICON_CACHE.get(muted)
+    if cached is not None:
+        return cached
+    icon = QIcon(_ToolbarVectorIconEngine("hide", muted=muted))
+    _HIDE_ICON_CACHE[muted] = icon
+    return icon
+
+
+def create_chevron_icon(muted: bool = False) -> QIcon:
+    """矢量下拉箭头图标（分组过多折叠时展开全部组）"""
+    cached = _CHEVRON_ICON_CACHE.get(muted)
+    if cached is not None:
+        return cached
+    icon = QIcon(_ToolbarVectorIconEngine("chevron", muted=muted))
+    _CHEVRON_ICON_CACHE[muted] = icon
     return icon
 
 
@@ -258,6 +401,10 @@ def _get_user32():
         user32.GetMonitorInfoW.restype = wintypes.BOOL
         user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
         user32.GetWindowRect.restype = wintypes.BOOL
+        user32.WindowFromPoint.argtypes = [wintypes.POINT]
+        user32.WindowFromPoint.restype = wintypes.HWND
+        user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+        user32.GetAncestor.restype = wintypes.HWND
         _WIN32_USER32_READY = True
     return user32
 
@@ -371,28 +518,73 @@ def set_win32_topmost(hwnd: int, topmost: bool) -> None:
         pass
 
 
-def raise_win32_window(hwnd: int, topmost: bool) -> None:
-    """将窗口温和抬升至可见最前（不抢输入焦点），确保从侧边弹开时不会被其他窗口遮挡。"""
+def is_win32_window_obscured(hwnd: int) -> bool:
+    """判断可见窗口是否被其他窗口遮挡（避免未置顶时被其他程序盖住，点托盘图标反而将其隐藏）。"""
+    if sys.platform != "win32" or not hwnd:
+        return False
+    try:
+        from ctypes import wintypes
+
+        user32 = _get_user32()
+        rc = wintypes.RECT()
+        if not user32.GetWindowRect(wintypes.HWND(hwnd), ctypes.byref(rc)):
+            return False
+        w = rc.right - rc.left
+        h = rc.bottom - rc.top
+        if w < 10 or h < 10:
+            return True
+        GA_ROOT = 2
+        pts = (
+            (rc.left + w // 2, rc.top + h // 2),
+            (rc.left + w // 4, rc.top + h // 4),
+            (rc.right - w // 4, rc.top + h // 4),
+            (rc.left + w // 4, rc.bottom - h // 4),
+            (rc.right - w // 4, rc.bottom - h // 4),
+        )
+        covered = 0
+        for px, py in pts:
+            hit = user32.WindowFromPoint(wintypes.POINT(px, py))
+            root = user32.GetAncestor(hit, GA_ROOT) if hit else 0
+            if int(root or 0) != int(hwnd):
+                covered += 1
+        return covered >= 3
+    except Exception:
+        return False
+
+
+def raise_win32_window(hwnd: int, topmost: bool, force_front: bool = False) -> None:
+    """将窗口抬升至可见最前（不抢输入焦点）；非置顶态传 force_front=True 时通过瞬时 TOPMOST->NOTOPMOST 越过前台窗口。"""
     if sys.platform != "win32" or not hwnd:
         return
     try:
         from ctypes import wintypes
 
         HWND_TOPMOST = wintypes.HWND(-1)
+        HWND_NOTOPMOST = wintypes.HWND(-2)
         HWND_TOP = wintypes.HWND(0)
         SWP_NOMOVE = 0x0002
         SWP_NOSIZE = 0x0001
         SWP_NOACTIVATE = 0x0010
         SWP_SHOWWINDOW = 0x0040
-        _get_user32().SetWindowPos(
-            wintypes.HWND(hwnd),
-            HWND_TOPMOST if topmost else HWND_TOP,
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
-        )
+        flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW
+        user32 = _get_user32()
+        if topmost:
+            user32.SetWindowPos(wintypes.HWND(hwnd), HWND_TOPMOST, 0, 0, 0, 0, flags)
+        elif force_front:
+            # Windows 上对未激活非置顶窗口仅用 HWND_TOP 无法盖过当前前台应用；
+            # 瞬时置顶再立即取消置顶可 100% 提到所有普通窗口最前且不残留 Pin 状态
+            user32.SetWindowPos(wintypes.HWND(hwnd), HWND_TOPMOST, 0, 0, 0, 0, flags)
+            user32.SetWindowPos(
+                wintypes.HWND(hwnd),
+                HWND_NOTOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            )
+        else:
+            user32.SetWindowPos(wintypes.HWND(hwnd), HWND_TOP, 0, 0, 0, 0, flags)
     except Exception:
         pass
 
@@ -590,7 +782,7 @@ class FloatingTickerWindow(QWidget):
     CORNER_MARGIN = 11
     EDGE_SNAP_MARGIN = 14
     EDGE_STRIP_THICKNESS = 5
-    EDGE_HIDE_DELAY_MS = 150
+    EDGE_HIDE_DELAY_MS = 220
     ANOMALY_RETRACT_DELAY_MS = 1220
     MIN_WIDTH = 165
     MAX_WIDTH = 680
@@ -637,6 +829,7 @@ class FloatingTickerWindow(QWidget):
         self._edge_collapsed: bool = False
         self._edge_animating: bool = False
         self._expand_grace_until: float = 0.0
+        self._last_tray_action_ts: float = 0.0
         self._expanded_geom: QRect = QRect()
 
         # 启动前先按交易时段自动匹配分组（仅当目标分组非空时切换）
@@ -694,7 +887,7 @@ class FloatingTickerWindow(QWidget):
         self._pin_timer = QTimer(self)
         self._pin_timer.setInterval(2000)
         self._pin_timer.timeout.connect(self._enforce_topmost)
-        if self.cfg.get("always_on_top", True):
+        if self.cfg.get("always_on_top", False):
             self._pin_timer.start()
 
         QTimer.singleShot(20, lambda: self.refresh_quotes(force_full=True))
@@ -704,18 +897,19 @@ class FloatingTickerWindow(QWidget):
         elif (
             self._docked_edge
             and bool(self.cfg.get("edge_auto_hide", True))
-            and not bool(self.cfg.get("always_on_top", True))
+            and not bool(self.cfg.get("always_on_top", False))
         ):
-            QTimer.singleShot(1200, self._try_collapse_to_edge)
+            self._edge_hide_timer.start(1200)
         QTimer.singleShot(220, self._sync_window_topmost)
 
     def _setup_window_flags(self) -> None:
         self.setWindowTitle("看盘小助手")
         flags = Qt.FramelessWindowHint | Qt.Tool
-        if self.cfg.get("always_on_top", True):
+        if self.cfg.get("always_on_top", False):
             flags |= Qt.WindowStaysOnTopHint
         self.setWindowFlags(flags)
         self.setAttribute(Qt.WA_TranslucentBackground)
+        self.setAttribute(Qt.WA_AlwaysShowToolTips, True)
         self.setMouseTracking(True)
         self.setMinimumSize(self.MIN_WIDTH, self.MIN_HEIGHT)
         self.setMaximumSize(self.MAX_WIDTH, self.MAX_HEIGHT)
@@ -741,7 +935,7 @@ class FloatingTickerWindow(QWidget):
         self.header_bar = QWidget(self.card)
         self.header_bar.setFixedHeight(17)
         header_layout = QHBoxLayout(self.header_bar)
-        header_layout.setContentsMargins(3, 0, 3, 0)
+        header_layout.setContentsMargins(2, 0, 2, 0)
         header_layout.setSpacing(1)
 
         self.group_bar = QWidget(self.header_bar)
@@ -750,33 +944,47 @@ class FloatingTickerWindow(QWidget):
         self._group_bar_layout.setContentsMargins(0, 0, 0, 0)
         self._group_bar_layout.setSpacing(2)
 
+        self.btn_group_more = QPushButton("", self.header_bar)
+        self.btn_group_more.setFixedSize(15, 15)
+        self.btn_group_more.setIconSize(QSize(10, 10))
+        self.btn_group_more.setAttribute(Qt.WA_AlwaysShowToolTips, True)
+        self.btn_group_more.setCursor(Qt.PointingHandCursor)
+        self.btn_group_more.clicked.connect(self._show_group_overflow_menu)
+        self.btn_group_more.hide()
+
         self.btn_pin = QPushButton("", self.header_bar)
         self.btn_pin.setFixedSize(16, 16)
-        self.btn_pin.setIconSize(QSize(11, 11))
+        self.btn_pin.setIconSize(QSize(12, 12))
+        self.btn_pin.setAttribute(Qt.WA_AlwaysShowToolTips, True)
         self.btn_pin.setCursor(Qt.PointingHandCursor)
         self.btn_pin.clicked.connect(self.toggle_always_on_top)
 
-        self.btn_add = self._make_icon_btn("+", "添加 / 管理自选股（A股/港股/美股）", self.open_search_dialog)
-        self.btn_mode = self._make_icon_btn(
-            "精", "切换「纯图模式（仅名称+走势图）」/「带价格模式」", self.toggle_minimal_mode
+        self.btn_add = self._make_icon_btn(
+            "", "添加自选：搜索添加 A股 / ETF / 板块 / 港股 / 美股", self.open_search_dialog
         )
-        self.btn_refresh = self._make_icon_btn("↻", "立即刷新行情", lambda: self.refresh_quotes(force_full=True))
+        self.btn_add.setIconSize(QSize(12, 12))
+        self.btn_mode = self._make_icon_btn(
+            "精", "显示模式：切换「极简纯图」/「完整行情」", self.toggle_minimal_mode
+        )
+        self.btn_refresh = self._make_icon_btn(
+            "", "立即刷新：手动拉取最新分时走势与行情", lambda: self.refresh_quotes(force_full=True)
+        )
+        self.btn_refresh.setIconSize(QSize(12, 12))
         self.btn_menu = QPushButton("", self.header_bar)
         self.btn_menu.setFixedSize(16, 16)
-        self.btn_menu.setIconSize(QSize(11, 11))
-        self.btn_menu.setToolTip("更多设置")
+        self.btn_menu.setIconSize(QSize(12, 12))
+        self.btn_menu.setAttribute(Qt.WA_AlwaysShowToolTips, True)
+        self.btn_menu.setToolTip("更多设置：显示选项、异动扫光提醒、摸鱼伪装与快捷键")
         self.btn_menu.setCursor(Qt.PointingHandCursor)
         self.btn_menu.clicked.connect(self._show_main_menu_from_button)
-        self.btn_hide = self._make_icon_btn("—", "隐藏到托盘（Alt+Q 老板键）", self.hide)
+        self.btn_hide = self._make_icon_btn("", "隐藏到托盘：老板键一键显隐", self._hide_to_tray)
+        self.btn_hide.setIconSize(QSize(12, 12))
 
-        header_layout.addWidget(self.group_bar)
+        header_layout.addWidget(self.group_bar, 0, Qt.AlignVCenter)
+        header_layout.addWidget(self.btn_group_more, 0, Qt.AlignVCenter)
         header_layout.addStretch()
-        header_layout.addWidget(self.btn_pin)
-        header_layout.addWidget(self.btn_add)
-        header_layout.addWidget(self.btn_mode)
-        header_layout.addWidget(self.btn_refresh)
-        header_layout.addWidget(self.btn_menu)
-        header_layout.addWidget(self.btn_hide)
+        for btn in (self.btn_pin, self.btn_add, self.btn_mode, self.btn_refresh, self.btn_menu, self.btn_hide):
+            header_layout.addWidget(btn, 0, Qt.AlignVCenter)
         root.addWidget(self.header_bar)
 
         # 股票列表区域（内嵌纯黑圆角画布）
@@ -900,6 +1108,7 @@ class FloatingTickerWindow(QWidget):
     def _make_icon_btn(self, text: str, tooltip: str, slot) -> QPushButton:
         btn = QPushButton(text, self.header_bar)
         btn.setFixedSize(16, 16)
+        btn.setAttribute(Qt.WA_AlwaysShowToolTips, True)
         btn.setToolTip(tooltip)
         btn.setCursor(Qt.PointingHandCursor)
         btn.clicked.connect(slot)
@@ -916,14 +1125,14 @@ class FloatingTickerWindow(QWidget):
         self._group_buttons.clear()
 
         groups = self.cfg.get("groups", [])
-        narrow = self.width() < 230
         sched_labels = {"cn": "白天自动切换", "us": "夜间自动切换", "none": "手动分组"}
         for g in groups:
             gid = g["id"]
             gname = str(g.get("name") or "自选")
-            display = gname[:2] if (narrow and len(groups) >= 3 and len(gname) > 2) else gname[:4]
+            display = gname[:4]
             btn = QPushButton(display, self.group_bar)
             btn.setCursor(Qt.PointingHandCursor)
+            btn.setAttribute(Qt.WA_AlwaysShowToolTips, True)
             btn.setFixedHeight(18 if self.width() >= 280 else 15)
             btn.setContextMenuPolicy(Qt.CustomContextMenu)
             sched_txt = sched_labels.get(g.get("schedule", "none"), "手动分组")
@@ -940,18 +1149,114 @@ class FloatingTickerWindow(QWidget):
 
     def _update_group_tab_styles(self, muted: bool = False) -> None:
         active_id = str(self.cfg.get("active_group_id") or "")
-        font_px = 10 if self.width() >= 280 else 9
-        btn_h = 18 if self.width() >= 280 else 15
-        narrow = self.width() < 230
+        win_w = max(self.MIN_WIDTH, self.width())
+        wide = win_w >= 280
+        font_px = 10 if wide else 9
+        btn_h = 18 if wide else 15
+        btn_sz = 20 if wide else 16
         groups = self.cfg.get("groups", [])
-        name_map = {g["id"]: str(g.get("name") or "自选") for g in groups}
+        if not groups:
+            if hasattr(self, "btn_group_more"):
+                self.btn_group_more.hide()
+            return
+
+        # 精确计算左侧分组栏可用像素宽度，避免分组增多或窗口变窄时文字被压扁或变成 "..."
+        compact_tab = win_w < 210
+        tab_pad_x = 3 if compact_tab else 4
+        tab_extra_w = 8 if compact_tab else 12
+        right_tools_w = 6 * btn_sz + 5 * 1 + 2
+        chrome_w = 20  # outer(4) + card root(12) + header_layout(4)
+        avail_w = max(36, win_w - chrome_w - right_tools_w)
+        spacing = 2
+
+        measure_font = QFont("Microsoft YaHei UI")
+        measure_font.setPixelSize(font_px)
+        measure_font.setWeight(QFont.Weight.Bold)
+        fm = QFontMetrics(measure_font)
+
+        full_name_map: dict[str, str] = {}
+        display_map: dict[str, str] = {}
+        req_w_map: dict[str, int] = {}
+        ordered_ids: list[str] = []
+        for g in groups:
+            gid = g["id"]
+            if gid not in self._group_buttons:
+                continue
+            ordered_ids.append(gid)
+            gname = str(g.get("name") or "自选")
+            full_name_map[gid] = gname
+            display = gname[:4]
+            display_map[gid] = display
+            req_w_map[gid] = max(16, fm.horizontalAdvance(display) + tab_extra_w)
+
+        def _fit_prefix_text(text: str, max_btn_w: int) -> tuple[str, int]:
+            """极窄窗口下按字符前缀裁剪（至少保留 1 个完整字符，绝不整段变成 '...'）。"""
+            inner_w = max(10, max_btn_w - tab_extra_w + 2)
+            for k in range(min(4, len(text)), 0, -1):
+                cand = text[:k]
+                if fm.horizontalAdvance(cand) <= inner_w:
+                    return cand, min(max_btn_w, max(16, fm.horizontalAdvance(cand) + tab_extra_w))
+            cand = text[:1] if text else "组"
+            return cand, max(18, max_btn_w)
+
+        if not ordered_ids:
+            if hasattr(self, "btn_group_more"):
+                self.btn_group_more.hide()
+            return
+
+        if active_id not in req_w_map:
+            active_id = ordered_ids[0]
+
+        total_all = sum(req_w_map[gid] for gid in ordered_ids) + max(0, len(ordered_ids) - 1) * spacing
+        more_w = 18 if wide else 14
+        has_overflow = total_all > avail_w and len(ordered_ids) > 1
+        visible_ids: set[str] = set()
+        width_override: dict[str, int] = {}
+
+        if not has_overflow:
+            visible_ids = set(ordered_ids)
+            if total_all > avail_w and len(ordered_ids) == 1:
+                only_id = ordered_ids[0]
+                clamped = max(22, avail_w)
+                fitted_txt, fitted_w = _fit_prefix_text(full_name_map[only_id], clamped)
+                display_map[only_id] = fitted_txt
+                width_override[only_id] = fitted_w
+        else:
+            budget = max(22, avail_w - more_w - spacing)
+            active_w = req_w_map[active_id]
+            if active_w > budget:
+                fitted_txt, fitted_w = _fit_prefix_text(full_name_map[active_id], budget)
+                display_map[active_id] = fitted_txt
+                width_override[active_id] = fitted_w
+                used_w = fitted_w
+            else:
+                used_w = active_w
+            visible_ids.add(active_id)
+
+            # 从当前激活分组向两侧扩散优先保留相邻分组，装不下的折叠进下拉按钮
+            act_idx = ordered_ids.index(active_id)
+            candidates: list[str] = []
+            max_dist = max(act_idx, len(ordered_ids) - 1 - act_idx)
+            for dist in range(1, max_dist + 1):
+                if act_idx - dist >= 0:
+                    candidates.append(ordered_ids[act_idx - dist])
+                if act_idx + dist < len(ordered_ids):
+                    candidates.append(ordered_ids[act_idx + dist])
+            for cid in candidates:
+                need = spacing + req_w_map[cid]
+                if used_w + need <= budget:
+                    visible_ids.add(cid)
+                    used_w += need
 
         for gid, btn in self._group_buttons.items():
-            gname = name_map.get(gid, "")
-            display = gname[:2] if (narrow and len(groups) >= 3 and len(gname) > 2) else gname[:4]
+            is_visible = gid in visible_ids
+            btn.setVisible(is_visible)
+            if not is_visible:
+                continue
+            display = display_map.get(gid, "")
             if btn.text() != display:
                 btn.setText(display)
-            btn.setFixedHeight(btn_h)
+            btn.setFixedSize(width_override.get(gid, req_w_map[gid]), btn_h)
             is_active = gid == active_id
             if is_active:
                 fg = "rgba(242, 242, 246, 0.42)" if muted else "#F5F5F7"
@@ -959,7 +1264,7 @@ class FloatingTickerWindow(QWidget):
                 bd = "transparent" if muted else "rgba(255, 255, 255, 0.18)"
                 weight = "700"
             else:
-                fg = "rgba(215, 215, 222, 0.15)" if muted else "rgba(215, 215, 222, 0.52)"
+                fg = "rgba(215, 215, 222, 0.15)" if muted else "rgba(215, 215, 222, 0.56)"
                 bg = "transparent"
                 bd = "transparent"
                 weight = "500"
@@ -969,7 +1274,7 @@ class FloatingTickerWindow(QWidget):
                 f" background: {bg};"
                 f" border: 1px solid {bd};"
                 f" border-radius: 6px;"
-                f" padding: 0 4px;"
+                f" padding: 0 {tab_pad_x}px;"
                 f" font-family: 'Microsoft YaHei UI';"
                 f" font-size: {font_px}px;"
                 f" font-weight: {weight};"
@@ -981,9 +1286,35 @@ class FloatingTickerWindow(QWidget):
                 f"}}"
             )
 
+        if hasattr(self, "btn_group_more"):
+            self.btn_group_more.setVisible(has_overflow)
+            if has_overflow:
+                hidden_cnt = len(ordered_ids) - len(visible_ids)
+                self.btn_group_more.setFixedSize(more_w, btn_h)
+                self.btn_group_more.setIconSize(QSize(11 if wide else 10, 11 if wide else 10))
+                self.btn_group_more.setIcon(create_chevron_icon(muted=muted))
+                self.btn_group_more.setToolTip(
+                    f"全部分组（共 {len(ordered_ids)} 个，已折叠 {hidden_cnt} 个）\n点击展开切换分组 / 顶栏滚轮也可快速切组"
+                )
+                more_bg = "transparent" if muted else "rgba(255, 255, 255, 0.06)"
+                more_bd = "transparent" if muted else "rgba(255, 255, 255, 0.12)"
+                self.btn_group_more.setStyleSheet(
+                    f"QPushButton {{"
+                    f" background: {more_bg};"
+                    f" border: 1px solid {more_bd};"
+                    f" border-radius: 6px;"
+                    f" padding: 0px;"
+                    f" margin: 0px;"
+                    f"}}"
+                    f"QPushButton:hover {{"
+                    f" background: rgba(255, 255, 255, 0.15);"
+                    f" border: 1px solid rgba(255, 255, 255, 0.24);"
+                    f"}}"
+                )
+
     def _set_toolbar_muted(self, muted: bool) -> None:
         btn_font_px = 10 if self.width() >= 280 else 9
-        pinned = bool(self.cfg.get("always_on_top", True))
+        pinned = bool(self.cfg.get("always_on_top", False))
         minimal = bool(self.cfg.get("minimal_mode", True))
         active_gid = str(self.cfg.get("active_group_id") or "")
         state = (muted, btn_font_px, pinned, minimal, active_gid)
@@ -991,6 +1322,7 @@ class FloatingTickerWindow(QWidget):
             return
         self._last_toolbar_state = state
 
+        btn_r = 10 if self.width() >= 280 else 8
         alpha = "0.24" if muted else "0.86"
         hover_bg = "rgba(255, 255, 255, 0.11)"
         hover_bd = "rgba(255, 255, 255, 0.18)"
@@ -1000,10 +1332,9 @@ class FloatingTickerWindow(QWidget):
             f" color: rgba(238, 238, 242, {alpha});"
             f" background: transparent;"
             f" border: 1px solid transparent;"
-            f" border-radius: 8px;"
-            f" font-family: 'Microsoft YaHei UI';"
-            f" font-size: {btn_font_px}px;"
-            f" font-weight: 600;"
+            f" border-radius: {btn_r}px;"
+            f" padding: 0px;"
+            f" margin: 0px;"
             f"}}"
             f"QPushButton:hover {{"
             f" color: #FFFFFF;"
@@ -1013,17 +1344,23 @@ class FloatingTickerWindow(QWidget):
         )
         for btn in (self.btn_add, self.btn_refresh, self.btn_menu, self.btn_hide):
             btn.setStyleSheet(btn_style)
+        self.btn_add.setIcon(create_add_icon(muted=muted))
+        self.btn_refresh.setIcon(create_refresh_icon(muted=muted))
         self.btn_menu.setIcon(create_gear_icon(muted=muted))
+        self.btn_hide.setIcon(create_hide_icon(muted=muted))
         self._update_mode_button_style(muted=muted)
         self._update_pin_button_style(muted=muted)
 
     def _update_pin_button_style(self, muted: bool = False) -> None:
-        pinned = bool(self.cfg.get("always_on_top", True))
+        pinned = bool(self.cfg.get("always_on_top", False))
+        btn_r = 10 if self.width() >= 280 else 8
+        pin_hk = self._get_hotkey("toggle_pin")
+        hk_txt = f"（{pin_hk}）" if pin_hk else ""
         self.btn_pin.setIcon(create_pin_icon(pinned=pinned, muted=muted))
         self.btn_pin.setToolTip(
-            "已强制置顶且贴边不自动隐藏（点击取消置顶）"
+            f"窗口置顶：已固定在最前，贴边不自动隐藏{hk_txt}\n点击取消置顶"
             if pinned
-            else "点击 Pin 强制置顶（贴边时不自动隐藏）"
+            else f"窗口置顶：当前未置顶{hk_txt}\n点击固定在最前（贴边时不自动隐藏）"
         )
         hover_bg = "rgba(255, 255, 255, 0.14)"
         hover_bd = "rgba(255, 255, 255, 0.22)"
@@ -1033,7 +1370,9 @@ class FloatingTickerWindow(QWidget):
                 QPushButton {{
                     background: rgba(255, 255, 255, 0.10);
                     border: 1px solid rgba(255, 255, 255, 0.20);
-                    border-radius: 8px;
+                    border-radius: {btn_r}px;
+                    padding: 0px;
+                    margin: 0px;
                 }}
                 QPushButton:hover {{
                     background: {hover_bg};
@@ -1047,7 +1386,9 @@ class FloatingTickerWindow(QWidget):
                 QPushButton {{
                     background: transparent;
                     border: 1px solid transparent;
-                    border-radius: 8px;
+                    border-radius: {btn_r}px;
+                    padding: 0px;
+                    margin: 0px;
                 }}
                 QPushButton:hover {{
                     background: {hover_bg};
@@ -1058,6 +1399,7 @@ class FloatingTickerWindow(QWidget):
 
     def _update_mode_button_style(self, muted: bool = False) -> None:
         btn_font_px = 10 if self.width() >= 280 else 9
+        btn_r = 10 if self.width() >= 280 else 8
         hover_bg = "rgba(255, 255, 255, 0.14)"
         hover_bd = "rgba(255, 255, 255, 0.22)"
         if self.cfg.get("minimal_mode", True) and not muted:
@@ -1067,7 +1409,9 @@ class FloatingTickerWindow(QWidget):
                     color: #F5F5F7;
                     background: rgba(255, 255, 255, 0.10);
                     border: 1px solid rgba(255, 255, 255, 0.20);
-                    border-radius: 8px;
+                    border-radius: {btn_r}px;
+                    padding: 0px;
+                    margin: 0px;
                     font-family: 'Microsoft YaHei UI';
                     font-size: {btn_font_px}px;
                     font-weight: 600;
@@ -1087,7 +1431,9 @@ class FloatingTickerWindow(QWidget):
                     color: rgba(238, 238, 242, {alpha});
                     background: transparent;
                     border: 1px solid transparent;
-                    border-radius: 8px;
+                    border-radius: {btn_r}px;
+                    padding: 0px;
+                    margin: 0px;
                     font-family: 'Microsoft YaHei UI';
                     font-size: {btn_font_px}px;
                     font-weight: 600;
@@ -1194,9 +1540,10 @@ class FloatingTickerWindow(QWidget):
         self.header_bar.setFixedHeight(header_h)
         for btn in (self.btn_pin, self.btn_add, self.btn_mode, self.btn_refresh, self.btn_menu, self.btn_hide):
             btn.setFixedSize(btn_sz, btn_sz)
-        icon_sz = QSize(13 if win_w >= 280 else 11, 13 if win_w >= 280 else 11)
-        self.btn_pin.setIconSize(icon_sz)
-        self.btn_menu.setIconSize(icon_sz)
+        icon_sz = QSize(14 if win_w >= 280 else 12, 14 if win_w >= 280 else 12)
+        for btn in (self.btn_pin, self.btn_add, self.btn_refresh, self.btn_menu, self.btn_hide):
+            btn.setIconSize(icon_sz)
+        self._update_group_tab_styles(muted=not self._hovered)
 
         # 按窗口宽度柔和自适应行高与底部栏高度（拉高窗口只增加可容纳条数，不会拉散行间距！）
         base_w = 200.0 if bool(self.cfg.get("minimal_mode", True)) else 252.0
@@ -1377,14 +1724,17 @@ class FloatingTickerWindow(QWidget):
         vis_hk = self._get_hotkey("toggle_visibility")
         pt_hk = self._get_hotkey("toggle_click_through")
         min_hk = self._get_hotkey("toggle_minimal")
+        is_minimal = bool(self.cfg.get("minimal_mode", True))
         self.btn_hide.setToolTip(
-            f"隐藏到托盘（{vis_hk} 老板键）" if vis_hk else "隐藏到托盘"
+            f"隐藏到托盘：老板键一键显隐（{vis_hk}）" if vis_hk else "隐藏到托盘"
         )
+        mode_hk_txt = f"（{min_hk}）" if min_hk else ""
         self.btn_mode.setToolTip(
-            f"切换「纯图模式」/「带价格模式」（{min_hk}）"
-            if min_hk
-            else "切换「纯图模式（仅名称+走势图）」/「带价格模式」"
+            f"显示模式：当前为「极简纯图」{mode_hk_txt}\n点击切换为带价格与涨跌幅模式"
+            if is_minimal
+            else f"显示模式：当前为「完整行情」{mode_hk_txt}\n点击切换为极简纯图模式"
         )
+        self._update_pin_button_style(muted=not self._hovered)
         if hasattr(self, "tray_icon"):
             parts = []
             if vis_hk:
@@ -1412,13 +1762,54 @@ class FloatingTickerWindow(QWidget):
             app.installNativeEventFilter(self._hotkey_filter)
         self._register_hotkeys(self.cfg.get("hotkeys", DEFAULT_HOTKEYS))
 
-    def _activate_from_external(self) -> None:
-        if not self.isVisible():
+    def _hide_to_tray(self) -> None:
+        QToolTip.hideText()
+        self._hovered = False
+        if hasattr(self, "_edge_hide_timer"):
+            self._edge_hide_timer.stop()
+        self.hide()
+
+    def _activate_from_external(self, animate: bool = False) -> None:
+        self._cancel_anomaly_auto_expand(clear_pending=True)
+        if hasattr(self, "_edge_hide_timer"):
+            self._edge_hide_timer.stop()
+        if hasattr(self, "_edge_anim") and self._edge_anim.state() == QVariantAnimation.Running:
+            self._edge_anim.stop()
+            self._edge_animating = False
+
+        was_hidden = not self.isVisible()
+        if was_hidden:
             self.show()
-        if self._edge_collapsed or self._edge_animating:
-            self._expand_from_edge(animate=False)
+
+        # 从隐藏状态恢复或卡片处于折叠/隐藏状态时，同步原子还原主卡片几何与可见性，杜绝卡在 5px 暗条或空白态
+        if self._edge_collapsed or self._edge_animating or not self.card.isVisible():
+            self._expand_from_edge(animate=(animate and not was_hidden))
+            if not self.card.isVisible() and not self._edge_animating:
+                target = QRect(self._expanded_geom) if self._expanded_geom.width() >= self.MIN_WIDTH else QRect(self.geometry())
+                self._finish_expand_show_card(target)
+
+        # 确保窗口位于有效屏幕内，并实时重新检测是否贴靠屏幕外边缘
+        if bool(self.cfg.get("edge_auto_hide", True)):
+            detected = self._detect_dockable_edge(self.frameGeometry())
+            if detected:
+                self._docked_edge = detected
+
+        self._expand_grace_until = time.monotonic() + 0.35
         self.raise_()
         self._sync_window_topmost()
+        raise_win32_window(int(self.winId()), self._should_stay_topmost(), force_front=True)
+
+        # 若窗口贴靠在屏幕边缘且未置顶，弹出展示 1 秒后自动检测并收起至侧边栏（鼠标移入窗口则立即暂停收起）
+        if (
+            self._docked_edge
+            and bool(self.cfg.get("edge_auto_hide", True))
+            and not bool(self.cfg.get("always_on_top", False))
+            and not self._edge_collapsed
+            and not self._edge_animating
+            and not self.frameGeometry().adjusted(-4, -4, 4, 4).contains(QCursor.pos())
+        ):
+            self._edge_hide_timer.start(1000)
+
         if time.monotonic() - self._last_refresh_ts >= 3.0:
             self.refresh_quotes(force_full=False)
 
@@ -1491,23 +1882,41 @@ class FloatingTickerWindow(QWidget):
             self._sync_hover_and_edge_after_popup()
 
     def _on_tray_activated(self, reason) -> None:
-        if reason in (QSystemTrayIcon.Trigger, QSystemTrayIcon.DoubleClick):
-            self.toggle_visibility()
+        now = time.monotonic()
+        if reason == QSystemTrayIcon.DoubleClick:
+            # 双击托盘图标始终确保展开并提到最前，绝不因 Trigger+DoubleClick 连发而误隐藏
+            self._last_tray_action_ts = now
+            self._activate_from_external(animate=False)
+            return
+        if reason == QSystemTrayIcon.Trigger:
+            if now - self._last_tray_action_ts < 0.18:
+                return
+            self._last_tray_action_ts = now
+            self._toggle_from_tray()
+
+    def _toggle_from_tray(self) -> None:
+        """托盘图标/菜单点击显隐：隐藏、贴边折叠或被其他窗口遮挡时一律提到最前显示，仅在完全可见且未被遮挡时隐藏。"""
+        if (
+            not self.isVisible()
+            or self._edge_collapsed
+            or self._edge_animating
+            or not self.card.isVisible()
+            or is_win32_window_obscured(int(self.winId()))
+        ):
+            self._activate_from_external(animate=False)
+        else:
+            self._hide_to_tray()
 
     def toggle_visibility(self) -> None:
-        if self.isVisible():
+        if self.isVisible() and not is_win32_window_obscured(int(self.winId())):
             if self._edge_collapsed or self._edge_animating:
                 self._expand_from_edge(animate=False)
-            self.hide()
+            self._hide_to_tray()
         else:
-            self.show()
-            if self._edge_collapsed or self._edge_animating:
-                self._expand_from_edge(animate=False)
-            self.raise_()
-            self._sync_window_topmost()
+            self._activate_from_external(animate=False)
 
     def _should_stay_topmost(self) -> bool:
-        if bool(self.cfg.get("always_on_top", True)):
+        if bool(self.cfg.get("always_on_top", False)):
             return True
         # Pin 关闭但启用了贴边隐藏且当前已吸附边缘时，保持 5px 暗条与临时弹开卡片在最前，
         # 避免被最大化/置顶窗口盖住导致鼠标移到边缘也看不见、弹不出来
@@ -1556,7 +1965,7 @@ class FloatingTickerWindow(QWidget):
         if for_tray:
             label = f"显示 / 隐藏 ({vis_hk})" if vis_hk else "显示 / 隐藏"
             act_toggle = QAction(label, menu)
-            act_toggle.triggered.connect(self.toggle_visibility)
+            act_toggle.triggered.connect(self._toggle_from_tray)
             menu.addAction(act_toggle)
 
         act_add = QAction("添加 / 管理自选股…", menu)
@@ -1727,7 +2136,7 @@ class FloatingTickerWindow(QWidget):
         pin_label = f"强制置顶 Pin ({pin_hk})" if pin_hk else "强制置顶 (Pin)"
         act_top = QAction(pin_label, menu)
         act_top.setCheckable(True)
-        act_top.setChecked(bool(self.cfg.get("always_on_top", True)))
+        act_top.setChecked(bool(self.cfg.get("always_on_top", False)))
         act_top.triggered.connect(self.toggle_always_on_top)
         menu.addAction(act_top)
 
@@ -1821,6 +2230,7 @@ class FloatingTickerWindow(QWidget):
         save_config(self.cfg)
         self._apply_row_styles()
         self._apply_responsive_layout()
+        self._update_hotkey_tooltips()
         self._sync_tray_menu()
 
     def toggle_stealth_color(self) -> None:
@@ -1976,6 +2386,48 @@ class FloatingTickerWindow(QWidget):
         idx = next((i for i, g in enumerate(groups) if g["id"] == active_id), 0)
         next_id = groups[(idx + step) % len(groups)]["id"]
         self._switch_group(next_id, manual=True)
+
+    def _show_group_overflow_menu(self) -> None:
+        """窄窗多分组时，点击下拉按钮展开全部分组快速切换与管理菜单"""
+        groups = self.cfg.get("groups", [])
+        if not groups:
+            return
+        active_id = str(self.cfg.get("active_group_id") or "")
+        sched_tags = {"cn": "白天", "us": "夜间"}
+
+        menu = QMenu(self)
+        menu.setStyleSheet(
+            """
+            QMenu {
+                background-color: #121214; color: #F2F2F5;
+                border: 1px solid #2A2A2E; border-radius: 9px; padding: 4px;
+                font-family: 'Microsoft YaHei UI'; font-size: 12px;
+            }
+            QMenu::item { padding: 5px 14px; border-radius: 5px; }
+            QMenu::item:selected { background-color: #242429; color: #FFFFFF; }
+            QMenu::separator { height: 1px; background: #222226; margin: 4px 6px; }
+            """
+        )
+        for g in groups:
+            gid = g["id"]
+            gname = str(g.get("name") or "自选")
+            cnt = len(g.get("stocks", []))
+            tag = sched_tags.get(str(g.get("schedule", "none")), "")
+            suffix = f"（{cnt}只 · {tag}）" if tag else f"（{cnt}只）"
+            act = QAction(f"{gname}{suffix}", menu)
+            act.setCheckable(True)
+            act.setChecked(gid == active_id)
+            act.triggered.connect(lambda checked=False, target_id=gid: self._switch_group(target_id, manual=True))
+            menu.addAction(act)
+
+        menu.addSeparator()
+        act_new = QAction("＋ 新建分组…", menu)
+        act_new.triggered.connect(self._create_new_group)
+        menu.addAction(act_new)
+
+        pos = self.btn_group_more.mapToGlobal(QPoint(0, self.btn_group_more.height() + 3))
+        menu.exec(pos)
+        QTimer.singleShot(0, self._sync_hover_and_edge_after_popup)
 
     def _show_group_context_menu(self, group_id: str, global_pos: QPoint) -> None:
         target = next((g for g in self.cfg.get("groups", []) if g["id"] == group_id), None)
@@ -2174,7 +2626,7 @@ class FloatingTickerWindow(QWidget):
             return False
         if bool(self.cfg.get("click_through", False)):
             return False
-        if bool(self.cfg.get("always_on_top", True)):
+        if bool(self.cfg.get("always_on_top", False)):
             return False
         if self._drag_pos is not None or self._resizing_edges or self._modal_open:
             return False
@@ -2185,7 +2637,7 @@ class FloatingTickerWindow(QWidget):
         return True
 
     def _try_collapse_to_edge(self) -> None:
-        if bool(self.cfg.get("always_on_top", True)):
+        if bool(self.cfg.get("always_on_top", False)):
             return
         now = time.monotonic()
         if now < self._expand_grace_until and not self._edge_collapsed and self._docked_edge:
@@ -2447,7 +2899,7 @@ class FloatingTickerWindow(QWidget):
         self._sync_tray_menu()
 
     def toggle_always_on_top(self) -> None:
-        new_val = not bool(self.cfg.get("always_on_top", True))
+        new_val = not bool(self.cfg.get("always_on_top", False))
         self.cfg["always_on_top"] = new_val
         save_config(self.cfg)
 
@@ -3138,7 +3590,7 @@ class FloatingTickerWindow(QWidget):
         super().showEvent(event)
         if not self._initializing:
             self._restart_timer()
-            if bool(self.cfg.get("always_on_top", True)) and hasattr(self, "_pin_timer"):
+            if bool(self.cfg.get("always_on_top", False)) and hasattr(self, "_pin_timer"):
                 self._pin_timer.start()
             if self._edge_collapsed and hasattr(self, "_edge_cursor_poll"):
                 self._edge_cursor_poll.start()
@@ -3211,7 +3663,7 @@ class FloatingTickerWindow(QWidget):
         if (
             hasattr(self, "_edge_hide_timer")
             and bool(self.cfg.get("edge_auto_hide", True))
-            and not bool(self.cfg.get("always_on_top", True))
+            and not bool(self.cfg.get("always_on_top", False))
             and self._docked_edge
         ):
             self._edge_hide_timer.start(self.EDGE_HIDE_DELAY_MS)
@@ -3226,9 +3678,10 @@ class FloatingTickerWindow(QWidget):
         if not self._resizing_edges:
             self.unsetCursor()
         if (
-            hasattr(self, "_edge_hide_timer")
+            self.isVisible()
+            and hasattr(self, "_edge_hide_timer")
             and bool(self.cfg.get("edge_auto_hide", True))
-            and not bool(self.cfg.get("always_on_top", True))
+            and not bool(self.cfg.get("always_on_top", False))
             and self._docked_edge
             and not self._edge_collapsed
         ):
