@@ -1545,14 +1545,15 @@ def _calc_turnover_prediction(
     if idx >= ny - 1 or (cur_time and cur_time >= "15:00"):
         pred_full = today_total
     else:
-        # 使用近 4 日平均分时占比曲线（若缺失则回退昨日占比）
+        # 优先使用昨日同期占比（yest_same / yest_full）做同比等比推算，保证预测放缩量方向与“较昨日同期增减”严格一致；
+        # 仅在昨日同期值异常缺失时才回退历史均值占比。
         r_cur = 0.0
-        if hist_ratios and len(hist_ratios) == ny:
+        if yest_full > 0 and yest_same > 0:
+            r_cur = yest_same / yest_full
+        elif hist_ratios and len(hist_ratios) == ny:
             r0 = hist_ratios[idx]
             r1 = hist_ratios[idx + 1] if idx + 1 < ny else 1.0
             r_cur = r0 + (r1 - r0) * frac
-        elif yest_full > 0 and yest_same > 0:
-            r_cur = yest_same / yest_full
 
         if r_cur >= 0.995:
             pred_full = today_total

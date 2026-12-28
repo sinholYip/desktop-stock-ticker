@@ -2050,16 +2050,41 @@ class FloatingTickerWindow(QWidget):
         act_vwap.triggered.connect(self.toggle_show_vwap)
         menu.addAction(act_vwap)
 
-        anomaly_label = (
-            "异动扫光提醒（涨红跌绿）"
-            if bool(self.cfg.get("red_up", True))
-            else "异动扫光提醒（绿涨红跌）"
+        anomaly_enabled = bool(self.cfg.get("anomaly_sweep", True))
+        cur_sens = str(self.cfg.get("anomaly_sensitivity", "medium") or "medium")
+        if cur_sens not in self.ANOMALY_SENSITIVITY_SPECS:
+            cur_sens = "medium"
+        sens_short = self.ANOMALY_SENSITIVITY_SPECS[cur_sens]["short"]
+        anomaly_menu_title = (
+            f"异动扫光提醒（{sens_short}）" if anomaly_enabled else "异动扫光提醒（已关闭）"
         )
-        act_anomaly = QAction(anomaly_label, menu)
+        anomaly_menu = QMenu(anomaly_menu_title, menu)
+        anomaly_menu.setStyleSheet(menu.styleSheet())
+
+        anomaly_label = (
+            "开启异动扫光提醒（涨红跌绿）"
+            if bool(self.cfg.get("red_up", True))
+            else "开启异动扫光提醒（绿涨红跌）"
+        )
+        act_anomaly = QAction(anomaly_label, anomaly_menu)
         act_anomaly.setCheckable(True)
-        act_anomaly.setChecked(bool(self.cfg.get("anomaly_sweep", True)))
+        act_anomaly.setChecked(anomaly_enabled)
         act_anomaly.triggered.connect(self.toggle_anomaly_sweep)
-        menu.addAction(act_anomaly)
+        anomaly_menu.addAction(act_anomaly)
+
+        anomaly_menu.addSeparator()
+        sens_group = QActionGroup(anomaly_menu)
+        for level_key in ("ultra", "high", "medium", "low"):
+            spec = self.ANOMALY_SENSITIVITY_SPECS[level_key]
+            act_lv = QAction(spec["label"], anomaly_menu)
+            act_lv.setCheckable(True)
+            act_lv.setChecked(cur_sens == level_key)
+            act_lv.triggered.connect(
+                lambda checked=False, lv=level_key: self.set_anomaly_sensitivity(lv)
+            )
+            sens_group.addAction(act_lv)
+            anomaly_menu.addAction(act_lv)
+        menu.addMenu(anomaly_menu)
 
         act_soft_amp = QAction("固定振幅软刻度（按比例压平小波动）", menu)
         act_soft_amp.setCheckable(True)
@@ -2271,6 +2296,15 @@ class FloatingTickerWindow(QWidget):
                 row.stop_anomaly_sweep()
             if self._anomaly_auto_expand_active:
                 self._try_retract_after_anomaly()
+        self._sync_tray_menu()
+
+    def set_anomaly_sensitivity(self, level: str) -> None:
+        if level not in self.ANOMALY_SENSITIVITY_SPECS:
+            return
+        self.cfg["anomaly_sensitivity"] = level
+        if not bool(self.cfg.get("anomaly_sweep", True)):
+            self.cfg["anomaly_sweep"] = True
+        save_config(self.cfg)
         self._sync_tray_menu()
 
     def toggle_soft_amplitude_scale(self) -> None:
@@ -3317,7 +3351,7 @@ class FloatingTickerWindow(QWidget):
             if turnover.bj_amount > 0
             else ""
         )
-        pred_basis = "近4日分时节奏" if turnover.hist_ratios else "昨日同期比例"
+        pred_basis = "昨日同期同比" if turnover.yest_same_time > 0 else "历史分时节奏"
         sse_tip = (
             f"市场成交额（沪深两市）：{amt_str} {bj_line}\n"
             f"  上证：{format_amount(turnover.sh_amount)}   深证：{format_amount(turnover.sz_amount)}\n"
@@ -3330,14 +3364,46 @@ class FloatingTickerWindow(QWidget):
         self.sse_left_box.setToolTip(sse_tip)
         self.sse_right_box.setToolTip(sse_tip)
 
-    @staticmethod
-    def _anomaly_thresholds(secid: str, market: str, code: str) -> tuple[float, float, float]:
-        """返回 (单次刷新异动阈值%, 90秒累计异动阈值%, 同向冷却秒数)。"""
+    ANOMALY_SENSITIVITY_SPECS: dict[str, dict] = {
+        "ultra": {
+            "short": "极高",
+            "label": "极高 · 超敏（个股 0.25% / 指数 0.08%）",
+            "index": (0.08, 0.16, 8.0),
+            "etf": (0.15, 0.30, 8.0),
+            "stock": (0.25, 0.50, 8.0),
+        },
+        "high": {
+            "short": "高",
+            "label": "高 · 灵敏（个股 0.32% / 指数 0.10%）",
+            "index": (0.10, 0.22, 10.0),
+            "etf": (0.20, 0.42, 10.0),
+            "stock": (0.32, 0.65, 10.0),
+        },
+        "medium": {
+            "short": "中",
+            "label": "中 · 标准（个股 0.45% / 指数 0.15%）",
+            "index": (0.15, 0.30, 12.0),
+            "etf": (0.30, 0.60, 12.0),
+            "stock": (0.45, 0.90, 12.0),
+        },
+        "low": {
+            "short": "低",
+            "label": "低 · 稳健（个股 0.75% / 指数 0.25%）",
+            "index": (0.25, 0.50, 18.0),
+            "etf": (0.50, 1.00, 18.0),
+            "stock": (0.75, 1.50, 18.0),
+        },
+    }
+
+    def _anomaly_thresholds(self, secid: str, market: str, code: str) -> tuple[float, float, float]:
+        """按当前灵敏度档位返回 (单次刷新异动阈值%, 90秒累计异动阈值%, 同向冷却秒数)。"""
+        level = str(self.cfg.get("anomaly_sensitivity", "medium") or "medium")
+        spec = self.ANOMALY_SENSITIVITY_SPECS.get(level, self.ANOMALY_SENSITIVITY_SPECS["medium"])
         if is_index_secid(secid, market, code):
-            return (0.15, 0.30, 12.0)
+            return spec["index"]
         if market in ("基", "板"):
-            return (0.30, 0.60, 12.0)
-        return (0.45, 0.90, 12.0)
+            return spec["etf"]
+        return spec["stock"]
 
     def _detect_price_anomaly(
         self,
