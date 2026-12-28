@@ -2051,29 +2051,26 @@ class FloatingTickerWindow(QWidget):
         menu.addAction(act_vwap)
 
         anomaly_enabled = bool(self.cfg.get("anomaly_sweep", True))
-        cur_sens = str(self.cfg.get("anomaly_sensitivity", "medium") or "medium")
-        if cur_sens not in self.ANOMALY_SENSITIVITY_SPECS:
-            cur_sens = "medium"
-        sens_short = self.ANOMALY_SENSITIVITY_SPECS[cur_sens]["short"]
-        anomaly_menu_title = (
-            f"异动扫光提醒（{sens_short}）" if anomaly_enabled else "异动扫光提醒（已关闭）"
+        cur_sens = (
+            "off"
+            if not anomaly_enabled
+            else str(self.cfg.get("anomaly_sensitivity", "medium") or "medium")
         )
-        anomaly_menu = QMenu(anomaly_menu_title, menu)
+        if cur_sens != "off" and cur_sens not in self.ANOMALY_SENSITIVITY_SPECS:
+            cur_sens = "medium"
+        sens_short = "无" if cur_sens == "off" else self.ANOMALY_SENSITIVITY_SPECS[cur_sens]["short"]
+        anomaly_menu = QMenu(f"异动扫光提醒（{sens_short}）", menu)
         anomaly_menu.setStyleSheet(menu.styleSheet())
 
-        anomaly_label = (
-            "开启异动扫光提醒（涨红跌绿）"
-            if bool(self.cfg.get("red_up", True))
-            else "开启异动扫光提醒（绿涨红跌）"
-        )
-        act_anomaly = QAction(anomaly_label, anomaly_menu)
-        act_anomaly.setCheckable(True)
-        act_anomaly.setChecked(anomaly_enabled)
-        act_anomaly.triggered.connect(self.toggle_anomaly_sweep)
-        anomaly_menu.addAction(act_anomaly)
+        sens_group = QActionGroup(anomaly_menu)
+        act_off = QAction("无 · 关闭异动提醒", anomaly_menu)
+        act_off.setCheckable(True)
+        act_off.setChecked(cur_sens == "off")
+        act_off.triggered.connect(lambda checked=False: self.set_anomaly_sensitivity("off"))
+        sens_group.addAction(act_off)
+        anomaly_menu.addAction(act_off)
 
         anomaly_menu.addSeparator()
-        sens_group = QActionGroup(anomaly_menu)
         for level_key in ("ultra", "high", "medium", "low"):
             spec = self.ANOMALY_SENSITIVITY_SPECS[level_key]
             act_lv = QAction(spec["label"], anomaly_menu)
@@ -2299,11 +2296,21 @@ class FloatingTickerWindow(QWidget):
         self._sync_tray_menu()
 
     def set_anomaly_sensitivity(self, level: str) -> None:
+        if level == "off":
+            self.cfg["anomaly_sensitivity"] = "off"
+            self.cfg["anomaly_sweep"] = False
+            save_config(self.cfg)
+            self._pending_anomaly_sweeps.clear()
+            for row in self._rows.values():
+                row.stop_anomaly_sweep()
+            if self._anomaly_auto_expand_active:
+                self._try_retract_after_anomaly()
+            self._sync_tray_menu()
+            return
         if level not in self.ANOMALY_SENSITIVITY_SPECS:
             return
         self.cfg["anomaly_sensitivity"] = level
-        if not bool(self.cfg.get("anomaly_sweep", True)):
-            self.cfg["anomaly_sweep"] = True
+        self.cfg["anomaly_sweep"] = True
         save_config(self.cfg)
         self._sync_tray_menu()
 
@@ -3367,31 +3374,31 @@ class FloatingTickerWindow(QWidget):
     ANOMALY_SENSITIVITY_SPECS: dict[str, dict] = {
         "ultra": {
             "short": "极高",
-            "label": "极高 · 超敏（个股 0.25% / 指数 0.08%）",
-            "index": (0.08, 0.16, 8.0),
-            "etf": (0.15, 0.30, 8.0),
-            "stock": (0.25, 0.50, 8.0),
+            "label": "极高 · 超敏（个股 0.12% / 指数 0.04%）",
+            "index": (0.04, 0.08, 5.0),
+            "etf": (0.08, 0.16, 5.0),
+            "stock": (0.12, 0.25, 5.0),
         },
         "high": {
             "short": "高",
-            "label": "高 · 灵敏（个股 0.32% / 指数 0.10%）",
-            "index": (0.10, 0.22, 10.0),
-            "etf": (0.20, 0.42, 10.0),
-            "stock": (0.32, 0.65, 10.0),
+            "label": "高 · 灵敏（个股 0.20% / 指数 0.06%）",
+            "index": (0.06, 0.13, 7.0),
+            "etf": (0.12, 0.25, 7.0),
+            "stock": (0.20, 0.40, 7.0),
         },
         "medium": {
             "short": "中",
-            "label": "中 · 标准（个股 0.45% / 指数 0.15%）",
-            "index": (0.15, 0.30, 12.0),
-            "etf": (0.30, 0.60, 12.0),
-            "stock": (0.45, 0.90, 12.0),
+            "label": "中 · 标准（个股 0.28% / 指数 0.10%）",
+            "index": (0.10, 0.20, 9.0),
+            "etf": (0.18, 0.36, 9.0),
+            "stock": (0.28, 0.55, 9.0),
         },
         "low": {
             "short": "低",
-            "label": "低 · 稳健（个股 0.75% / 指数 0.25%）",
-            "index": (0.25, 0.50, 18.0),
-            "etf": (0.50, 1.00, 18.0),
-            "stock": (0.75, 1.50, 18.0),
+            "label": "低 · 稳健（个股 0.45% / 指数 0.16%）",
+            "index": (0.16, 0.32, 12.0),
+            "etf": (0.30, 0.60, 12.0),
+            "stock": (0.45, 0.90, 12.0),
         },
     }
 

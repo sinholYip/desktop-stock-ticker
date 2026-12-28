@@ -91,7 +91,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "stock_full_day_scale": False,  # False(默认): 个股分时横向铺满无右侧大空白；True: 按全天进度留白
     "show_vwap": True,  # True: 显示分时均价线（VWAP）
     "anomaly_sweep": True,  # True: 股价上涨/下跌异动时显示红/绿色动效扫光
-    "anomaly_sensitivity": "medium",  # "ultra" | "high" | "medium" | "low"
+    "anomaly_sensitivity": "medium",  # "off" | "ultra" | "high" | "medium" | "low"
     "fixed_amplitude_scale": False,  # False(默认): 自适应铺满清晰展示波动；True: 固定软刻度压平小波动
     "show_sse_volume": True,  # 是否在底部显示两市成交额走势栏
     "hotkeys": DEFAULT_HOTKEYS,
@@ -227,8 +227,12 @@ def load_config() -> dict[str, Any]:
 
     if cfg.get("docked_edge") not in (None, "left", "right", "top"):
         cfg["docked_edge"] = None
-    if cfg.get("anomaly_sensitivity") not in ("ultra", "high", "medium", "low"):
+    if cfg.get("anomaly_sensitivity") not in ("off", "ultra", "high", "medium", "low"):
         cfg["anomaly_sensitivity"] = "medium"
+    if not bool(cfg.get("anomaly_sweep", True)):
+        cfg["anomaly_sensitivity"] = "off"
+    elif cfg["anomaly_sensitivity"] == "off":
+        cfg["anomaly_sweep"] = False
     return cfg
 
 
