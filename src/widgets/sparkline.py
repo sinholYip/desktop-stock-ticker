@@ -11,17 +11,28 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import QApplication, QLabel, QSizePolicy, QVBoxLayout, QWidget
 
+from win11_theme import FONT_MONO_FAMILY, FluentTheme, build_fluent_theme
+
 
 class _CrosshairHud(QWidget):
-    """全局复用的极简十字查价悬浮微标（无焦点、鼠标穿透、零延迟跟随）"""
+    """全局复用的极简十字查价悬浮微标（无焦点、鼠标穿透、零延迟跟随，支持 Win11 深浅双色）"""
 
     _instance: "_CrosshairHud | None" = None
+    _active_theme: FluentTheme | None = None
 
     @classmethod
     def get(cls) -> "_CrosshairHud":
         if cls._instance is None:
             cls._instance = cls()
+            if cls._active_theme is not None:
+                cls._instance.apply_theme(cls._active_theme)
         return cls._instance
+
+    @classmethod
+    def set_global_theme(cls, theme: FluentTheme) -> None:
+        cls._active_theme = theme
+        if cls._instance is not None:
+            cls._instance.apply_theme(theme)
 
     @classmethod
     def hide_global(cls) -> None:
@@ -41,20 +52,23 @@ class _CrosshairHud(QWidget):
         lay.setContentsMargins(0, 0, 0, 0)
         self._label = QLabel("", self)
         self._label.setTextFormat(Qt.RichText)
+        lay.addWidget(self._label)
+        self.apply_theme(self._active_theme or build_fluent_theme("system"))
+
+    def apply_theme(self, theme: FluentTheme) -> None:
         self._label.setStyleSheet(
-            """
-            QLabel {
-                background-color: rgba(14, 14, 18, 242);
-                color: #F2F2F5;
-                border: 1px solid rgba(255, 255, 255, 0.16);
-                border-radius: 6px;
-                padding: 2px 7px;
-                font-family: 'Consolas', 'Microsoft YaHei UI';
+            f"""
+            QLabel {{
+                background-color: {theme.hud_bg};
+                color: {theme.text_primary};
+                border: 1px solid {theme.hud_border};
+                border-radius: 4px;
+                padding: 3px 8px;
+                font-family: {FONT_MONO_FAMILY};
                 font-size: 11px;
-            }
+            }}
             """
         )
-        lay.addWidget(self._label)
 
     def show_at(self, html: str, anchor_global: QPoint, row_height: int) -> None:
         self._label.setText(html)
@@ -151,8 +165,10 @@ class SparklineWidget(QWidget):
         self,
         parent: QWidget | None = None,
         series_mode: str = "price",
+        theme: FluentTheme | None = None,
     ) -> None:
         super().__init__(parent)
+        self._theme: FluentTheme = theme or build_fluent_theme("system")
         self._series_mode = series_mode  # "price" | "turnover"
         self._prices: list[float] = []
         self._times: list[str] = []
@@ -248,20 +264,28 @@ class SparklineWidget(QWidget):
         self._cache_pixmap = None
         self.update()
 
+    def set_theme(self, theme: FluentTheme) -> None:
+        if self._theme.signature == theme.signature:
+            return
+        self._theme = theme
+        self._cache_pixmap = None
+        self.update()
+
     def _trend_color(self) -> QColor:
+        t = self._theme
         if self._series_mode == "turnover":
-            return self.COLOR_STEALTH_UP if self._stealth_dimmed else self.COLOR_TURNOVER_TODAY
+            return QColor(t.stealth_up if self._stealth_dimmed else t.turnover_today_hex)
         if not self._prices or self._pre_close <= 0:
-            return self.COLOR_FLAT
+            return QColor(t.market_flat)
         diff = self._prices[-1] - self._pre_close
         if abs(diff) < 1e-9:
-            return self.COLOR_FLAT
+            return QColor(t.market_flat)
         is_up = diff > 0
         if self._stealth_dimmed:
-            return self.COLOR_STEALTH_UP if is_up else self.COLOR_STEALTH_DOWN
+            return QColor(t.stealth_up if is_up else t.stealth_down)
         if self._red_up:
-            return self.COLOR_RED if is_up else self.COLOR_GREEN
-        return self.COLOR_GREEN if is_up else self.COLOR_RED
+            return QColor(t.market_red if is_up else t.market_green)
+        return QColor(t.market_green if is_up else t.market_red)
 
     def paintEvent(self, event) -> None:  # noqa: N802
         rect = self.rect()
@@ -277,14 +301,14 @@ class SparklineWidget(QWidget):
             p = QPainter(pm)
             p.setRenderHint(QPainter.Antialiasing, True)
 
-            pad_x = 3.5
+            pad_x = 2.0
             pad_y = max(2.5, min(5.5, rect.height() * 0.13))
             w = max(1.0, rect.width() - pad_x * 2)
             h = max(1.0, rect.height() - pad_y * 2)
 
             if not self._prices:
                 mid_y = _snap_px(pad_y + h / 2.0, dpr)
-                pen = QPen(QColor(255, 255, 255, 42), max(0.75, 1.0 / dpr))
+                pen = QPen(self._theme.spark_ref_line, max(0.75, 1.0 / dpr))
                 pen.setDashPattern([2.5, 2.5])
                 p.setPen(pen)
                 p.drawLine(QPointF(pad_x, mid_y), QPointF(pad_x + w, mid_y))
@@ -315,13 +339,13 @@ class SparklineWidget(QWidget):
         hairline = max(0.75, 1.0 / dpr)
         sx = _snap_px(hx, dpr)
 
-        v_pen = QPen(QColor(255, 255, 255, 130), hairline)
+        v_pen = QPen(self._theme.crosshair_line, hairline)
         v_pen.setDashPattern([2.0, 2.0])
         painter.setPen(v_pen)
         painter.drawLine(QPointF(sx, pad_y), QPointF(sx, pad_y + h))
 
         dot_c = self._trend_color()
-        painter.setPen(QPen(QColor("#FFFFFF"), 1.0))
+        painter.setPen(QPen(self._theme.crosshair_dot_ring, 1.1))
         painter.setBrush(dot_c)
         r = 2.4
         painter.drawEllipse(QRectF(hx - r, hy - r, r * 2.0, r * 2.0))
@@ -343,6 +367,7 @@ class SparklineWidget(QWidget):
         anchor = self.mapToGlobal(QPoint(int(round(hx)), 0))
         t_txt = self._times[idx] if idx < len(self._times) else ""
 
+        t = self._theme
         if self._series_mode == "turnover":
             cur_v = self._prices[idx]
             cur_txt = self._fmt_turnover_short(cur_v)
@@ -351,33 +376,34 @@ class SparklineWidget(QWidget):
                 diff_yi = (cur_v - self._compare_series[idx]) / 1e8
                 sign = "+" if diff_yi > 0 else ""
                 if diff_yi > 0:
-                    dc = "#FB7185" if self._red_up else "#34D399"
+                    dc = t.market_red if self._red_up else t.market_green
                 elif diff_yi < 0:
-                    dc = "#34D399" if self._red_up else "#FB7185"
+                    dc = t.market_green if self._red_up else t.market_red
                 else:
-                    dc = "#A1A1A6"
+                    dc = t.market_flat
                 diff_html = f'&nbsp;<span style="color:{dc};font-weight:600">{sign}{diff_yi:.0f}亿</span>'
-            time_html = f'<span style="color:#9A9AA4">{t_txt}</span>&nbsp;&nbsp;' if t_txt else ""
-            html = f'{time_html}<span style="color:#F5F5F7;font-weight:700">今{cur_txt}</span>{diff_html}'
+            time_html = f'<span style="color:{t.hud_time_hex}">{t_txt}</span>&nbsp;&nbsp;' if t_txt else ""
+            html = f'{time_html}<span style="color:{t.hud_val_hex};font-weight:700">今{cur_txt}</span>{diff_html}'
         else:
             p = self._prices[idx]
             pre = self._pre_close if self._pre_close > 0 else self._prices[0]
             pct = ((p - pre) / pre * 100.0) if pre > 0 else 0.0
             sign = "+" if pct > 0 else ""
             if abs(pct) < 1e-6:
-                pc = "#A1A1A6"
+                pc = t.market_flat
             elif pct > 0:
-                pc = "#FF5263" if self._red_up else "#00D296"
+                pc = t.market_red if self._red_up else t.market_green
             else:
-                pc = "#00D296" if self._red_up else "#FF5263"
+                pc = t.market_green if self._red_up else t.market_red
             dec = 3 if (self._decimal >= 3 and p < 10) else 2
-            time_html = f'<span style="color:#9A9AA4">{t_txt}</span>&nbsp;&nbsp;' if t_txt else ""
+            time_html = f'<span style="color:{t.hud_time_hex}">{t_txt}</span>&nbsp;&nbsp;' if t_txt else ""
             html = (
                 f'{time_html}'
-                f'<span style="color:#F5F5F7;font-weight:700">{p:.{dec}f}</span>&nbsp;&nbsp;'
+                f'<span style="color:{t.hud_val_hex};font-weight:700">{p:.{dec}f}</span>&nbsp;&nbsp;'
                 f'<span style="color:{pc};font-weight:700">{sign}{pct:.2f}%</span>'
             )
 
+        _CrosshairHud.set_global_theme(t)
         _CrosshairHud.get().show_at(html, anchor, self.height())
 
     def clear_hover(self) -> None:
@@ -433,7 +459,7 @@ class SparklineWidget(QWidget):
             max_candidates.append(self._pred_value)
         if not max_candidates:
             mid_y = _snap_px(pad_y + h / 2.0, dpr)
-            pen = QPen(QColor(255, 255, 255, 42), hairline)
+            pen = QPen(self._theme.spark_ref_line, hairline)
             pen.setDashPattern([2.5, 2.5])
             painter.setPen(pen)
             painter.drawLine(QPointF(pad_x, mid_y), QPointF(pad_x + w, mid_y))
@@ -441,6 +467,7 @@ class SparklineWidget(QWidget):
 
         max_v = max(max_candidates) * 1.08
         total_slots = max(len(yest) - 1, len(today) - 1, 240)
+        t = self._theme
 
         def map_y(val: float) -> float:
             ratio = max(0.0, min(1.0, val / max_v))
@@ -449,8 +476,8 @@ class SparklineWidget(QWidget):
         # 1. 预测全天成交额参考虚线（物理像素对齐）
         if self._pred_value > 0:
             pred_y = _snap_px(map_y(self._pred_value), dpr)
-            pred_c = QColor(self.COLOR_STEALTH_DOWN if self._stealth_dimmed else self.COLOR_TURNOVER_PRED)
-            pred_c.setAlpha(110)
+            pred_c = QColor(t.stealth_down if self._stealth_dimmed else t.turnover_pred_hex)
+            pred_c.setAlpha(118 if t.is_dark else 135)
             pred_pen = QPen(pred_c, hairline)
             pred_pen.setDashPattern([2.5, 2.5])
             painter.setPen(pred_pen)
@@ -458,8 +485,8 @@ class SparklineWidget(QWidget):
 
         # 2. 昨日全天累计成交额曲线（降采样防重叠）
         if yest:
-            yest_c = QColor(self.COLOR_STEALTH_DOWN if self._stealth_dimmed else self.COLOR_TURNOVER_YEST)
-            yest_c.setAlpha(170)
+            yest_c = QColor(t.stealth_down if self._stealth_dimmed else t.turnover_yest_hex)
+            yest_c.setAlpha(170 if t.is_dark else 160)
             yest_pts = [
                 QPointF(pad_x + (idx / max(len(yest) - 1, 1)) * w, map_y(val))
                 for idx, val in enumerate(yest)
@@ -476,7 +503,7 @@ class SparklineWidget(QWidget):
 
         # 3. 今日实时累计成交额曲线（锐利主线 + 通透底部渐变）
         if today:
-            today_c = QColor(self.COLOR_STEALTH_UP if self._stealth_dimmed else self.COLOR_TURNOVER_TODAY)
+            today_c = QColor(t.stealth_up if self._stealth_dimmed else t.turnover_today_hex)
             denom = total_slots if self._full_day_scale else max(len(today) - 1, 1)
             self._plot_geom = (pad_x, pad_y, w, h, 0.0, max_v, denom)
             pts = [
@@ -572,7 +599,7 @@ class SparklineWidget(QWidget):
 
         # 1. 昨收参考虚线（物理像素中心对齐，杜绝跨像素发虚）
         base_y = _snap_px(map_y(pre_close), dpr)
-        base_pen = QPen(QColor(255, 255, 255, 52), hairline)
+        base_pen = QPen(self._theme.spark_ref_line, hairline)
         base_pen.setDashPattern([2.0, 2.5])
         painter.setPen(base_pen)
         painter.drawLine(QPointF(pad_x, base_y), QPointF(pad_x + w, base_y))
@@ -668,8 +695,8 @@ class SparklineWidget(QWidget):
                 vwap_path.moveTo(vwap_pts[0])
                 for pt in vwap_pts[1:]:
                     vwap_path.lineTo(pt)
-                vwap_c = QColor(self.COLOR_VWAP_STEALTH if self._stealth_dimmed else self.COLOR_VWAP)
-                vwap_c.setAlpha(92 if self._stealth_dimmed else 168)
+                vwap_c = QColor(self._theme.vwap_stealth_hex if self._stealth_dimmed else self._theme.vwap_hex)
+                vwap_c.setAlpha(98 if self._stealth_dimmed else (172 if self._theme.is_dark else 198))
                 vwap_w = max(0.88, min(1.18, h * 0.039))
                 painter.setPen(QPen(vwap_c, vwap_w, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
                 painter.setBrush(Qt.NoBrush)

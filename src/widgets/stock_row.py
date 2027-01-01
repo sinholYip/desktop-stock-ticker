@@ -30,30 +30,27 @@ from PySide6.QtWidgets import (
 
 from market_api import StockQuote, format_amount, format_volume, is_index_secid
 from widgets.sparkline import SparklineWidget
-
-
-# 纯粹黑白灰系徽章：无色偏、高对比银白字 + 暗炭灰胶囊
-MARKET_BADGE_COLORS = {
-    "A": ("#F0F0F3", "rgba(255, 255, 255, 0.18)"),
-    "板": ("#E4E4E7", "rgba(255, 255, 255, 0.16)"),
-    "基": ("#E4E4E7", "rgba(255, 255, 255, 0.16)"),
-    "港": ("#E4E4E7", "rgba(255, 255, 255, 0.16)"),
-    "美": ("#E4E4E7", "rgba(255, 255, 255, 0.16)"),
-    "指": ("#E4E4E7", "rgba(255, 255, 255, 0.16)"),
-}
+from win11_theme import (
+    FONT_MONO_FAMILY,
+    FONT_UI_FAMILY,
+    FONT_UI_PRIMARY,
+    FluentTheme,
+    build_fluent_theme,
+    make_ui_font,
+    style_win11_menu,
+)
 
 
 class _AnomalySweepOverlay(QWidget):
     """异动扫光覆盖层：无焦点、鼠标穿透，仅在触发异动时显示，静止零开销"""
 
-    COLOR_RED = QColor("#FF2E43")
-    COLOR_GREEN = QColor("#00E07A")
-
-    def __init__(self, parent: QWidget) -> None:
+    def __init__(self, parent: QWidget, theme: FluentTheme | None = None) -> None:
         super().__init__(parent)
+        self._theme: FluentTheme = theme or build_fluent_theme("system")
         self._progress: float = 0.0
-        self._base_color: QColor = QColor(self.COLOR_RED)
-        self._bright_color: QColor = QColor("#FF6B78")
+        self._is_red: bool = True
+        self._base_color: QColor = QColor(self._theme.sweep_red)
+        self._bright_color: QColor = QColor(self._theme.sweep_red_bright)
         self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
         self.setAttribute(Qt.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WA_NoSystemBackground, True)
@@ -67,9 +64,21 @@ class _AnomalySweepOverlay(QWidget):
         self._anim.valueChanged.connect(self._on_anim_value)
         self._anim.finished.connect(self._on_anim_finished)
 
+    def apply_theme(self, theme: FluentTheme) -> None:
+        self._theme = theme
+        self._sync_colors()
+
+    def _sync_colors(self) -> None:
+        if self._is_red:
+            self._base_color = QColor(self._theme.sweep_red)
+            self._bright_color = QColor(self._theme.sweep_red_bright)
+        else:
+            self._base_color = QColor(self._theme.sweep_green)
+            self._bright_color = QColor(self._theme.sweep_green_bright)
+
     def start(self, is_red: bool) -> None:
-        self._base_color = QColor(self.COLOR_RED if is_red else self.COLOR_GREEN)
-        self._bright_color = QColor("#FF6B78" if is_red else "#4DFFB0")
+        self._is_red = is_red
+        self._sync_colors()
         self._anim.stop()
         self._progress = 0.0
         parent = self.parentWidget()
@@ -110,15 +119,16 @@ class _AnomalySweepOverlay(QWidget):
 
         rect = QRectF(0.7, 0.7, w - 1.4, h - 1.4)
         clip = QPainterPath()
-        clip.addRoundedRect(rect, 6.0, 6.0)
+        clip.addRoundedRect(rect, 4.0, 4.0)
 
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing, True)
         p.setClipPath(clip)
 
+        a_scale = self._theme.sweep_alpha_scale
         # 1. 全行饱满底色泛光（余光也能秒定位红/绿异动标的）
         wash = QColor(self._base_color)
-        wash.setAlpha(int(round(78 * env)))
+        wash.setAlpha(int(round(74 * env * a_scale)))
         p.fillRect(rect, wash)
 
         # 2. 高饱和斜向扫光光带：左 -> 右强烈划过整个标的区域
@@ -133,9 +143,9 @@ class _AnomalySweepOverlay(QWidget):
         c_edge = QColor(self._base_color)
         c_edge.setAlpha(0)
         c_mid = QColor(self._base_color)
-        c_mid.setAlpha(int(round(112 * beam_fade)))
+        c_mid.setAlpha(int(round(108 * beam_fade * a_scale)))
         c_core = QColor(self._bright_color)
-        c_core.setAlpha(int(round(178 * beam_fade)))
+        c_core.setAlpha(int(round(170 * beam_fade * a_scale)))
         grad.setColorAt(0.00, c_edge)
         grad.setColorAt(0.24, c_mid)
         grad.setColorAt(0.46, c_core)
@@ -145,10 +155,10 @@ class _AnomalySweepOverlay(QWidget):
         grad.setColorAt(1.00, c_edge)
         p.fillRect(rect, grad)
 
-        # 3. 醒目红/绿霓虹描边强化视觉边界
+        # 3. 醒目红/绿描边强化视觉边界
         p.setClipping(False)
         border = QColor(self._base_color)
-        border.setAlpha(int(round(225 * env)))
+        border.setAlpha(int(round(215 * env * a_scale)))
         p.setPen(QPen(border, 1.4))
         p.setBrush(Qt.NoBrush)
         p.drawPath(clip)
@@ -180,9 +190,11 @@ class StockRowWidget(QWidget):
         show_vwap: bool = True,
         soft_amplitude_scale: bool = False,
         groups_provider=None,
+        theme: FluentTheme | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
+        self._theme: FluentTheme = theme or build_fluent_theme("system")
         self.secid = secid
         self._name = name
         self._code = code
@@ -196,10 +208,12 @@ class StockRowWidget(QWidget):
         self._groups_provider = groups_provider
         self._last_quote: StockQuote | None = None
         self._max_name_chars = 4
-        self._row_height = 25
-        self._badge_font_px = 8
-        self._last_scale_key: tuple[int, int, bool] | None = None
-        self._last_badge_style_key: tuple[int, bool, str] | None = None
+        self._avail_name_w = 48
+        self._row_height = 26
+        self._badge_font_px = 9
+        self._delete_font_px = 10
+        self._last_scale_key: tuple[int, int, bool, int, int] | None = None
+        self._last_badge_style_key: tuple[int, bool, str, bool, str] | None = None
         self._last_pct_color: str = ""
         self._press_global_pos: QPoint | None = None
         self._is_dragging: bool = False
@@ -236,17 +250,17 @@ class StockRowWidget(QWidget):
         self.badge_label = QLabel(self._market, self.left_box)
         self.badge_label.setAlignment(Qt.AlignCenter)
         self.badge_label.setFixedSize(15, 15)
-        self._apply_badge_style(font_px=8)
+        self._apply_badge_style(font_px=9)
 
         self.name_label = QLabel(self._name, self.left_box)
-        self.name_label.setFont(QFont("Microsoft YaHei UI", 8))
-        self.name_label.setStyleSheet("color: #ECEEF6; background: transparent;")
+        self.name_label.setFont(make_ui_font(11))
+        self.name_label.setStyleSheet(f"color: {self._theme.text_primary}; background: transparent;")
 
         left_layout.addWidget(self.badge_label, 0, Qt.AlignVCenter)
         left_layout.addWidget(self.name_label, 1, Qt.AlignVCenter)
 
         # 中间主角：分时走势缩略图（自适应拉伸）
-        self.sparkline = SparklineWidget(self, series_mode="price")
+        self.sparkline = SparklineWidget(self, series_mode="price", theme=self._theme)
 
         # 右侧：涨跌幅 & 现价（纯图模式下隐藏）
         self.quote_box = QWidget(self)
@@ -257,15 +271,13 @@ class StockRowWidget(QWidget):
 
         self.pct_label = QLabel("--", self.quote_box)
         self.pct_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        pct_font = QFont("Consolas", 8)
-        pct_font.setBold(True)
-        self.pct_label.setFont(pct_font)
-        self.pct_label.setStyleSheet("color: #8B949E; background: transparent;")
+        self.pct_label.setFont(make_ui_font(11, QFont.Bold))
+        self.pct_label.setStyleSheet(f"color: {self._theme.market_flat}; background: transparent;")
 
         self.price_label = QLabel("--", self.quote_box)
         self.price_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        self.price_label.setFont(QFont("Consolas", 7))
-        self.price_label.setStyleSheet("color: #B4B4BC; background: transparent;")
+        self.price_label.setFont(make_ui_font(10))
+        self.price_label.setStyleSheet(f"color: {self._theme.text_secondary}; background: transparent;")
 
         quote_layout.addWidget(self.pct_label)
         quote_layout.addWidget(self.price_label)
@@ -283,51 +295,67 @@ class StockRowWidget(QWidget):
         self.btn_delete.clicked.connect(lambda: self.remove_requested.emit(self.secid))
         self.btn_delete.hide()
 
-        self._sweep_overlay = _AnomalySweepOverlay(self)
+        self._sweep_overlay = _AnomalySweepOverlay(self, theme=self._theme)
         self._apply_row_stylesheet(dragging=False)
 
+    def apply_theme(self, theme: FluentTheme) -> None:
+        self._theme = theme
+        self._last_badge_style_key = None
+        self._last_pct_color = ""
+        self._apply_row_stylesheet(dragging=self._is_dragging)
+        self._apply_badge_style()
+        self._apply_delete_btn_style(font_px=self._delete_font_px)
+        self.price_label.setStyleSheet(f"color: {theme.text_secondary}; background: transparent;")
+        self.sparkline.set_theme(theme)
+        self._sweep_overlay.apply_theme(theme)
+        self._refresh_quote_labels()
+
     def _apply_delete_btn_style(self, font_px: int = 10) -> None:
+        self._delete_font_px = font_px
+        t = self._theme
         self.btn_delete.setStyleSheet(
             f"""
             QPushButton {{
-                color: rgba(229, 229, 231, 0.78);
-                background-color: rgba(26, 26, 30, 245);
-                border: 1px solid rgba(255, 255, 255, 0.20);
+                color: {t.delete_fg};
+                background-color: {t.delete_bg};
+                border: 1px solid {t.delete_border};
                 border-radius: 4px;
+                font-family: {FONT_UI_FAMILY};
                 font-size: {font_px}px;
-                font-weight: 700;
+                font-weight: 600;
                 padding-bottom: 1px;
             }}
             QPushButton:hover {{
                 color: #FFFFFF;
-                background-color: #E53935;
-                border-color: #E53935;
+                background-color: {t.danger_hover_bg};
+                border-color: {t.danger_hover_bg};
             }}
             """
         )
 
     def _apply_row_stylesheet(self, dragging: bool = False) -> None:
+        t = self._theme
         if dragging:
             self.setStyleSheet(
-                """
-                QWidget#StockRow {
-                    background-color: rgba(34, 34, 38, 230);
-                    border: 1px solid rgba(255, 255, 255, 0.24);
-                    border-radius: 6px;
-                }
+                f"""
+                QWidget#StockRow {{
+                    background-color: {t.row_drag_bg};
+                    border: 1px solid {t.row_drag_border};
+                    border-radius: 4px;
+                }}
                 """
             )
         else:
             self.setStyleSheet(
-                """
-                QWidget#StockRow {
+                f"""
+                QWidget#StockRow {{
                     background-color: transparent;
                     border: 1px solid transparent;
-                    border-radius: 6px;
-                }
-                QWidget#StockRow:hover {
-                    background-color: rgba(255, 255, 255, 0.055);
-                }
+                    border-radius: 4px;
+                }}
+                QWidget#StockRow:hover {{
+                    background-color: {t.row_hover_bg};
+                }}
                 """
             )
 
@@ -358,92 +386,126 @@ class StockRowWidget(QWidget):
         if font_px is not None:
             self._badge_font_px = font_px
         px = self._badge_font_px
-        key = (px, self._stealth_dimmed, self._market)
+        t = self._theme
+        key = (px, self._stealth_dimmed, self._market, t.is_dark, t.accent_hex)
         if key == self._last_badge_style_key:
             return
         self._last_badge_style_key = key
         if self._stealth_dimmed:
-            fg, border = "#7A7A80", "rgba(255, 255, 255, 0.09)"
+            fg, border = t.badge_stealth_fg, t.badge_stealth_border
         else:
-            fg, border = MARKET_BADGE_COLORS.get(self._market, ("#EBEBEF", "rgba(255, 255, 255, 0.16)"))
+            fg, border = t.badge_fg, t.badge_border
         self.badge_label.setStyleSheet(
-            f"color: {fg}; background-color: rgba(26, 26, 30, 235); "
-            f"border: 1px solid {border}; border-radius: 4px; "
-            f"font-size: {px}px; font-weight: 600; font-family: 'Microsoft YaHei UI';"
+            f"color: {fg}; background-color: {t.badge_bg}; "
+            f"border: 1px solid {border}; border-radius: 4px; padding: 0px; "
+            f"font-size: {px}px; font-weight: 600; font-family: {FONT_UI_FAMILY};"
         )
         if hasattr(self, "name_label"):
-            self.name_label.setStyleSheet("color: #F2F2F5; background: transparent;")
+            self.name_label.setStyleSheet(f"color: {t.text_primary}; background: transparent;")
 
-    def apply_scale(self, row_height: int, window_width: int) -> None:
-        """根据窗口当前宽高响应式调整行高、字号、徽标与名称宽度"""
-        clamped_h = max(22, min(68, row_height))
-        scale_key = (clamped_h, window_width, self._minimal_mode)
+    def _compute_scale_metrics(self, row_height: int, window_width: int) -> dict:
+        """统一计算行内像素级字号与尺寸，保证测量与排版 100% 一致且在 165px 极窄下依然锐利清晰。"""
+        clamped_h = max(24, min(68, row_height))
+        h_factor = clamped_h / (26.0 if self._minimal_mode else 30.0)
+        w_factor = window_width / (205.0 if self._minimal_mode else 252.0)
+        scale = max(0.85, min(1.55, min(h_factor, max(0.85, w_factor))))
+
+        badge_sz = max(15, min(21, int(round(16.0 * scale))))
+        badge_font_px = max(9, min(12, int(round(10.0 * scale))))
+        delete_font_px = max(10, min(13, int(round(11.0 * scale))))
+        name_px = max(11, min(15, int(round(11.5 * scale))))
+        pct_px = max(11, min(15, int(round(11.5 * scale))))
+        price_px = max(10, min(13, int(round(10.5 * scale))))
+        pad_x = 3 if window_width < 185 else (4 if window_width < 195 else max(5, int(round(5.0 * scale))))
+        pad_y = 1 if clamped_h <= 30 else max(2, int(round(2.0 * scale)))
+        spacing = 2 if window_width < 185 else (3 if window_width < 195 else 4)
+        max_cjk_chars = 7 if window_width >= 330 else (5 if window_width >= 260 else 4)
+
+        return {
+            "clamped_h": clamped_h,
+            "scale": scale,
+            "badge_sz": badge_sz,
+            "badge_font_px": badge_font_px,
+            "delete_font_px": delete_font_px,
+            "name_px": name_px,
+            "pct_px": pct_px,
+            "price_px": price_px,
+            "pad_x": pad_x,
+            "pad_y": pad_y,
+            "spacing": spacing,
+            "max_cjk_chars": max_cjk_chars,
+        }
+
+    def measure_preferred_widths(self, row_height: int, window_width: int) -> tuple[int, int]:
+        """按当前像素字体和真实文本宽度计算左区（徽标+名称）与右区（涨跌幅+现价）的紧凑所需宽度。"""
+        m = self._compute_scale_metrics(row_height, window_width)
+        name_font = make_ui_font(m["name_px"], QFont.Medium if m["scale"] >= 1.15 else QFont.Normal)
+        fm_name = QFontMetrics(name_font)
+        # 按全角汉字视觉宽度作为上限（避免把「科创50」这种含窄数字的名称误截断为「科创5…」）
+        max_name_px = fm_name.horizontalAdvance("中" * m["max_cjk_chars"])
+        raw_name_px = fm_name.horizontalAdvance(self._name)
+        left_w = m["badge_sz"] + 3 + min(raw_name_px, max_name_px) + 3
+
+        pct_font = make_ui_font(m["pct_px"], QFont.Bold)
+        price_font = make_ui_font(m["price_px"], QFont.Normal)
+        fm_pct = QFontMetrics(pct_font)
+        fm_price = QFontMetrics(price_font)
+        pct_txt = self.pct_label.text() if self.pct_label.text() != "--" else "+8.88%"
+        price_txt = self.price_label.text() if self.price_label.text() != "--" else "999.99"
+        quote_w = max(
+            fm_pct.horizontalAdvance(pct_txt),
+            fm_price.horizontalAdvance(price_txt),
+        ) + 3
+        return left_w, quote_w
+
+    def apply_scale(
+        self,
+        row_height: int,
+        window_width: int,
+        shared_left_w: int = 0,
+        shared_quote_w: int = 0,
+    ) -> None:
+        """根据窗口当前宽高响应式调整行高、整数像素字号、徽标与名称宽度（极窄尺寸下清晰锐利且不误截断）"""
+        m = self._compute_scale_metrics(row_height, window_width)
+        clamped_h = m["clamped_h"]
+        scale_key = (clamped_h, window_width, self._minimal_mode, shared_left_w, shared_quote_w)
         if scale_key == self._last_scale_key:
             return
         self._last_scale_key = scale_key
         self._row_height = clamped_h
         self.setFixedHeight(self._row_height)
 
-        # 结合行高与宽度计算柔和缩放因子（1.0 为迷你默认基准）
-        h_factor = self._row_height / 25.0
-        w_factor = window_width / (200.0 if self._minimal_mode else 252.0)
-        scale = max(0.76, min(1.55, min(h_factor, max(0.76, w_factor))))
+        self._row_layout.setContentsMargins(m["pad_x"], m["pad_y"], m["pad_x"], m["pad_y"])
+        self._row_layout.setSpacing(m["spacing"])
 
-        pad_x = 4 if window_width < 195 else max(5, int(6 * scale))
-        pad_y = max(1, int(2 * scale))
-        spacing = 3 if window_width < 195 else max(4, int(5 * scale))
-        self._row_layout.setContentsMargins(pad_x, pad_y, pad_x, pad_y)
-        self._row_layout.setSpacing(spacing)
-
-        # 徽标、原地删除按钮与名称字号自适应
-        badge_sz = max(13, min(20, int(15 * scale)))
+        badge_sz = m["badge_sz"]
         self.badge_label.setFixedSize(badge_sz, badge_sz)
         self.btn_delete.setFixedSize(badge_sz, badge_sz)
-        self._apply_badge_style(font_px=max(7, min(11, int(8 * scale))))
-        self._apply_delete_btn_style(font_px=max(9, min(13, int(10 * scale))))
+        self._apply_badge_style(font_px=m["badge_font_px"])
+        self._apply_delete_btn_style(font_px=m["delete_font_px"])
 
-        name_pt = max(6.8, min(11.5, 8.0 * scale))
-        name_font = QFont("Microsoft YaHei UI")
-        name_font.setPointSizeF(name_pt)
-        name_font.setWeight(QFont.Medium if scale >= 1.15 else QFont.Normal)
+        name_font = make_ui_font(m["name_px"], QFont.Medium if m["scale"] >= 1.15 else QFont.Normal)
         self.name_label.setFont(name_font)
+        self._max_name_chars = m["max_cjk_chars"]
 
-        # 宽度足够时显示更多汉字；完整模式极窄时略收紧名称留出右侧现价/涨跌幅空间
-        if window_width >= 330:
-            self._max_name_chars = 7
-        elif window_width >= 260:
-            self._max_name_chars = 5
-        elif not self._minimal_mode and window_width < 205:
-            self._max_name_chars = 3
-        else:
-            self._max_name_chars = 4
-
-        # 右侧价格/涨跌幅字号自适应，按真实字体宽度保底，避免右端数字被截断
-        pct_pt = max(6.8, min(11.0, 8.0 * scale))
-        pct_font = QFont("Consolas")
-        pct_font.setPointSizeF(pct_pt)
-        pct_font.setBold(True)
+        pct_font = make_ui_font(m["pct_px"], QFont.Bold)
         self.pct_label.setFont(pct_font)
 
-        price_pt = max(6.2, min(9.5, 7.0 * scale))
-        price_font = QFont("Consolas")
-        price_font.setPointSizeF(price_pt)
+        price_font = make_ui_font(m["price_px"], QFont.Normal)
         self.price_label.setFont(price_font)
-        self.price_label.setVisible(self._row_height >= 24)
+        self.price_label.setVisible(self._row_height >= 26)
 
-        fm_pct = QFontMetrics(pct_font)
-        fm_price = QFontMetrics(price_font)
-        quote_w = max(
-            int(48 * scale),
-            fm_pct.horizontalAdvance(self.pct_label.text() if self.pct_label.text() != "--" else "+10.00%") + 3,
-            fm_price.horizontalAdvance(self.price_label.text() if self.price_label.text() != "--" else "19999.99") + 3,
-        )
+        pref_left, pref_quote = self.measure_preferred_widths(self._row_height, window_width)
+        max_quote = int(window_width * 0.31)
+        quote_w = max(40, min(shared_quote_w if shared_quote_w > 0 else pref_quote, max_quote))
         self.quote_box.setFixedWidth(quote_w)
 
-        left_w = int(badge_sz + 8 + ((self._max_name_chars + 0.6) * name_pt * 1.38))
-        max_left = int(window_width * (0.46 if self._minimal_mode else 0.36))
-        min_left = 48 if (not self._minimal_mode and window_width < 205) else 58
-        self.left_box.setFixedWidth(max(min_left, min(left_w, max_left)))
+        max_left = int(window_width * (0.48 if self._minimal_mode else 0.39))
+        min_left = 46 if (not self._minimal_mode and window_width < 205) else 52
+        raw_left = shared_left_w if shared_left_w > 0 else pref_left
+        left_w = max(min_left, min(raw_left, max_left))
+        self.left_box.setFixedWidth(left_w)
+        self._avail_name_w = max(20, left_w - badge_sz - 3)
         self.sparkline.setMinimumWidth(20 if window_width < 210 else 44)
 
         self.name_label.setText(self._elide_name(self._name))
@@ -513,19 +575,24 @@ class StockRowWidget(QWidget):
         super().mouseReleaseEvent(event)
 
     def _elide_name(self, text: str) -> str:
-        if len(text) > self._max_name_chars:
-            return text[: self._max_name_chars] + "…"
-        return text
+        if not text:
+            return ""
+        fm = QFontMetrics(self.name_label.font())
+        max_w = max(20, self._avail_name_w)
+        if fm.horizontalAdvance(text) <= max_w:
+            return text
+        return fm.elidedText(text, Qt.ElideRight, max_w)
 
     def _color_for_change(self, change: float) -> str:
+        t = self._theme
         if abs(change) < 1e-9:
-            return "#8B949E"
+            return t.market_flat
         if self._stealth_dimmed:
-            return "#94A3B8" if change > 0 else "#6E7681"
+            return t.stealth_up if change > 0 else t.stealth_down
         is_up = change > 0
         if self._red_up:
-            return "#FF4D5A" if is_up else "#00C48C"
-        return "#00C48C" if is_up else "#FF4D5A"
+            return t.market_red if is_up else t.market_green
+        return t.market_green if is_up else t.market_red
 
     def update_quote(self, quote: StockQuote) -> None:
         if quote.error and self._last_quote is not None:
@@ -632,31 +699,7 @@ class StockRowWidget(QWidget):
 
     def _show_context_menu(self, pos) -> None:
         menu = QMenu(self)
-        menu.setStyleSheet(
-            """
-            QMenu {
-                background-color: #141416;
-                color: #E5E5E7;
-                border: 1px solid #2A2A2E;
-                border-radius: 8px;
-                padding: 4px;
-                font-family: 'Microsoft YaHei UI';
-                font-size: 12px;
-            }
-            QMenu::item {
-                padding: 5px 16px;
-                border-radius: 5px;
-            }
-            QMenu::item:selected {
-                background-color: #242428;
-            }
-            QMenu::separator {
-                height: 1px;
-                background: rgba(255, 255, 255, 0.08);
-                margin: 4px 8px;
-            }
-            """
-        )
+        style_win11_menu(menu, self._theme)
 
         act_pin = QAction("置顶此股票", menu)
         act_up = QAction("上移一位", menu)

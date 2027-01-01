@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-from PySide6.QtCore import QPoint, Qt, QThread, QTimer, Signal
-from PySide6.QtGui import QFont
+from PySide6.QtCore import QPoint, QRectF, QSize, Qt, QThread, QTimer, Signal
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPen
 from PySide6.QtWidgets import (
     QDialog,
     QFrame,
@@ -11,11 +11,95 @@ from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QPushButton,
+    QStyle,
+    QStyledItemDelegate,
     QVBoxLayout,
     QWidget,
 )
 
 from market_api import SearchResult, get_cached_board_secid, resolve_board_secid, search_stocks
+from win11_theme import (
+    FONT_UI_FAMILY,
+    FONT_UI_PRIMARY,
+    FluentTheme,
+    apply_win11_backdrop,
+    build_fluent_theme,
+    clear_backdrop_background,
+    fluent_input_qss,
+    is_win11_or_newer,
+    prepare_backdrop_widget,
+    scrollbar_qss,
+)
+
+
+class _FluentSearchItemDelegate(QStyledItemDelegate):
+    """WinUI 3 ListViewItem 风格绘制器：独立区分 Hover、Selected（左侧 3px 系统强调色竖条）、键盘 Focus 与「已添加」标记。"""
+
+    def __init__(self, theme: FluentTheme, parent=None) -> None:
+        super().__init__(parent)
+        self._theme = theme
+
+    def set_theme(self, theme: FluentTheme) -> None:
+        self._theme = theme
+
+    def sizeHint(self, option, index) -> QSize:  # noqa: N802
+        return QSize(option.rect.width(), 32)
+
+    def paint(self, painter: QPainter, option, index) -> None:  # noqa: N802
+        t = self._theme
+        rect = QRectF(option.rect).adjusted(2, 1, -2, -1)
+        selected = bool(option.state & QStyle.State_Selected)
+        hovered = bool(option.state & QStyle.State_MouseOver)
+        focused = bool(option.state & QStyle.State_HasFocus)
+
+        painter.save()
+        painter.setRenderHint(QPainter.Antialiasing, True)
+
+        # 1. 中性半透明磁贴底（保留底层毛玻璃透色）
+        if selected:
+            bg = QColor(255, 255, 255, 26 if hovered else 20) if t.is_dark else QColor(0, 0, 0, 20 if hovered else 14)
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(bg)
+            painter.drawRoundedRect(rect, 4.0, 4.0)
+            # WinUI 3 标志性左侧 3px × 16px 系统强调色圆角竖条
+            pill_h = min(16.0, rect.height() - 10.0)
+            pill_y = rect.center().y() - pill_h / 2.0
+            painter.setBrush(QColor(t.accent_indicator_hex))
+            painter.drawRoundedRect(QRectF(rect.left() + 1.5, pill_y, 3.0, pill_h), 1.5, 1.5)
+        elif hovered:
+            bg = QColor(255, 255, 255, 16) if t.is_dark else QColor(0, 0, 0, 10)
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(bg)
+            painter.drawRoundedRect(rect, 4.0, 4.0)
+
+        # 2. 独立键盘焦点轮廓（不与 selected 混淆）
+        if focused:
+            painter.setPen(QPen(QColor(255, 255, 255, 150) if t.is_dark else QColor(0, 0, 0, 150), 1.0))
+            painter.setBrush(Qt.NoBrush)
+            painter.drawRoundedRect(rect.adjusted(0.5, 0.5, -0.5, -0.5), 4.0, 4.0)
+
+        # 3. 文本 + 右侧独立「已添加」强调色标记
+        raw_text = str(index.data(Qt.DisplayRole) or "")
+        added = bool(index.data(Qt.UserRole + 1))
+        font = QFont(FONT_UI_PRIMARY)
+        font.setPixelSize(12)
+        painter.setFont(font)
+        fm = QFontMetrics(font)
+
+        right_pad = 10.0
+        if added:
+            badge_txt = "✓ 已添加"
+            bw = fm.horizontalAdvance(badge_txt) + 6
+            badge_rect = QRectF(rect.right() - bw - 6, rect.top(), bw, rect.height())
+            painter.setPen(QColor(t.accent_text_primary))
+            painter.drawText(badge_rect, Qt.AlignRight | Qt.AlignVCenter, badge_txt)
+            right_pad = bw + 14.0
+
+        text_rect = QRectF(rect.left() + 11.0, rect.top(), max(20.0, rect.width() - 11.0 - right_pad), rect.height())
+        elided = fm.elidedText(raw_text, Qt.ElideRight, int(text_rect.width()))
+        painter.setPen(QColor(255, 255, 255, 240) if t.is_dark else QColor(0, 0, 0, 228))
+        painter.drawText(text_rect, Qt.AlignLeft | Qt.AlignVCenter, elided)
+        painter.restore()
 
 
 class _BoardResolveWorker(QThread):
@@ -58,9 +142,13 @@ class SearchStockDialog(QDialog):
         existing_secids: set[str],
         existing_board_names: dict[str, str] | None = None,
         group_name: str = "",
+        theme: FluentTheme | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
+        self._theme: FluentTheme = theme or build_fluent_theme("system")
+        self._uses_dwm: bool = is_win11_or_newer()
+        self._backdrop_active: bool = False
         self._existing = set(existing_secids)
         self._board_name_to_secid: dict[str, str] = dict(existing_board_names or {})
         self._gn_to_real_secid: dict[str, str] = {}
@@ -71,8 +159,11 @@ class SearchStockDialog(QDialog):
         self._drag_pos: QPoint | None = None
 
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.Dialog | Qt.WindowStaysOnTopHint)
-        self.setAttribute(Qt.WA_TranslucentBackground)
-        self.setFixedSize(330, 390)
+        if self._uses_dwm:
+            prepare_backdrop_widget(self)
+        else:
+            self.setAttribute(Qt.WA_TranslucentBackground)
+        self.setFixedSize(336, 396)
 
         self._debounce = QTimer(self)
         self._debounce.setSingleShot(True)
@@ -81,25 +172,89 @@ class SearchStockDialog(QDialog):
 
         self._build_ui()
 
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        if self._uses_dwm:
+            res = apply_win11_backdrop(self, self._theme, corner_preference=2, enable_backdrop=True)
+            self._backdrop_active = res.ok
+            self._sync_card_style()
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        if self._uses_dwm:
+            clear_backdrop_background(self, self._theme, self._backdrop_active)
+            return
+        super().paintEvent(event)
+
+    def _sync_card_style(self) -> None:
+        t = self._theme
+        if self._uses_dwm and self._backdrop_active:
+            self._card.setStyleSheet("QFrame#SearchCard { background: transparent; border: none; }")
+        else:
+            self._card.setStyleSheet(
+                f"""
+                QFrame#SearchCard {{
+                    background-color: {t.flyout_bg};
+                    border: 1px solid {t.flyout_border};
+                    border-radius: 8px;
+                }}
+                """
+            )
+
+    def apply_theme(self, theme: FluentTheme) -> None:
+        self._theme = theme
+        t = theme
+        if self._uses_dwm and self.isVisible():
+            prepare_backdrop_widget(self)
+            res = apply_win11_backdrop(self, t, corner_preference=2, enable_backdrop=True)
+            self._backdrop_active = res.ok
+        self._sync_card_style()
+        self._title_label.setStyleSheet(f"color: {t.text_primary}; background: transparent;")
+        self._close_btn.setStyleSheet(
+            f"""
+            QPushButton {{
+                color: {t.text_secondary}; background: transparent; border: none;
+                font-family: {FONT_UI_FAMILY}; font-size: 12px; border-radius: 4px;
+            }}
+            QPushButton:hover {{
+                color: #FFFFFF; background: {t.danger_hover_bg};
+            }}
+            """
+        )
+        self.input_edit.setStyleSheet(fluent_input_qss(t, font_px=12, pill=True, height_px=34))
+        self.status_label.setStyleSheet(
+            f"color: {t.text_secondary}; font-size: 11px; font-family: {FONT_UI_FAMILY}; background: transparent;"
+        )
+        self._delegate.set_theme(t)
+        self.list_widget.setStyleSheet(
+            f"""
+            QListWidget {{
+                background-color: {t.layer_bg};
+                border: 1px solid {t.layer_border};
+                border-radius: 8px;
+                padding: 4px;
+                outline: none;
+                color: {t.text_primary};
+                font-family: {FONT_UI_FAMILY};
+                font-size: 12px;
+            }}
+            {scrollbar_qss(t, width=4)}
+            """
+        )
+        self.list_widget.viewport().update()
+        self.repaint()
+
     def _build_ui(self) -> None:
+        t = self._theme
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(6, 6, 6, 6)
+        outer.setContentsMargins(0, 0, 0, 0) if self._uses_dwm else outer.setContentsMargins(6, 6, 6, 6)
 
         card = QFrame(self)
         card.setObjectName("SearchCard")
-        card.setStyleSheet(
-            """
-            QFrame#SearchCard {
-                background-color: rgba(16, 16, 18, 250);
-                border: 1px solid #2A2A2E;
-                border-radius: 12px;
-            }
-            """
-        )
+        self._card = card
         outer.addWidget(card)
 
         layout = QVBoxLayout(card)
-        layout.setContentsMargins(14, 12, 14, 12)
+        layout.setContentsMargins(16, 14, 16, 14)
         layout.setSpacing(10)
 
         # 顶栏
@@ -111,105 +266,45 @@ class SearchStockDialog(QDialog):
             else "添加自选（板块 / A股 / 港股 / 美股）"
         )
         title = QLabel(title_txt, card)
-        title.setFont(QFont("Microsoft YaHei UI", 9, QFont.DemiBold))
-        title.setStyleSheet("color: #E6EDF3; background: transparent;")
+        title.setFont(QFont(FONT_UI_PRIMARY, 10, QFont.DemiBold))
+        self._title_label = title
 
-        close_btn = QPushButton("×", card)
-        close_btn.setFixedSize(22, 22)
+        close_btn = QPushButton("✕", card)
+        close_btn.setFixedSize(26, 24)
         close_btn.setCursor(Qt.PointingHandCursor)
-        close_btn.setStyleSheet(
-            """
-            QPushButton {
-                color: #8B949E; background: transparent; border: none;
-                font-size: 16px; border-radius: 5px;
-            }
-            QPushButton:hover {
-                color: #FFFFFF; background: rgba(255, 255, 255, 0.12);
-            }
-            """
-        )
         close_btn.clicked.connect(self.close)
+        self._close_btn = close_btn
 
         header.addWidget(title)
         header.addStretch()
         header.addWidget(close_btn)
         layout.addLayout(header)
 
-        # 搜索输入框
+        # Windows 11 搜索栏全胶囊圆角输入框（匹配 Win11 搜索面板）
         self.input_edit = QLineEdit(card)
         self.input_edit.setPlaceholderText("搜名称/代码/首字母：kc50 / 588710 / bdt / 茅台 / NVDA")
         self.input_edit.setClearButtonEnabled(True)
         self.input_edit.setFixedHeight(34)
-        self.input_edit.setStyleSheet(
-            """
-            QLineEdit {
-                background-color: #0A0A0B;
-                border: 1px solid #2A2A2E;
-                border-radius: 8px;
-                padding: 0 10px;
-                color: #F2F2F4;
-                font-family: 'Microsoft YaHei UI';
-                font-size: 12px;
-            }
-            QLineEdit:focus {
-                border: 1px solid #52525B;
-                background-color: #0E0E10;
-            }
-            """
-        )
         self.input_edit.textChanged.connect(self._on_text_changed)
         self.input_edit.returnPressed.connect(self._on_return_pressed)
         layout.addWidget(self.input_edit)
 
         # 状态提示
         self.status_label = QLabel("支持搜索同花顺行业/概念板块、A股、ETF、指数、港股、美股", card)
-        self.status_label.setStyleSheet(
-            "color: #8B949E; font-size: 11px; font-family: 'Microsoft YaHei UI'; background: transparent;"
-        )
         layout.addWidget(self.status_label)
 
-        # 搜索结果列表
+        # 搜索结果列表（WinUI 3 8px 柔和层面板 + 自定义 Delegate）
         self.list_widget = QListWidget(card)
-        self.list_widget.setStyleSheet(
-            """
-            QListWidget {
-                background-color: #0A0A0B;
-                border: 1px solid rgba(255, 255, 255, 0.05);
-                border-radius: 8px;
-                padding: 3px;
-                outline: none;
-                color: #E5E5E7;
-                font-family: 'Microsoft YaHei UI';
-                font-size: 12px;
-            }
-            QListWidget::item {
-                padding: 7px 8px;
-                border-radius: 6px;
-                margin-bottom: 2px;
-            }
-            QListWidget::item:hover {
-                background-color: #1D1E21;
-            }
-            QListWidget::item:selected {
-                background-color: #26272B;
-                color: #FFFFFF;
-            }
-            QScrollBar:vertical {
-                width: 5px;
-                background: transparent;
-            }
-            QScrollBar::handle:vertical {
-                background: rgba(255, 255, 255, 0.16);
-                border-radius: 2px;
-            }
-            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
-                height: 0px;
-            }
-            """
-        )
+        self.list_widget.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.list_widget.setTextElideMode(Qt.ElideRight)
+        self.list_widget.setSpacing(1)
+        self.list_widget.setMouseTracking(True)
+        self._delegate = _FluentSearchItemDelegate(t, self.list_widget)
+        self.list_widget.setItemDelegate(self._delegate)
         self.list_widget.itemClicked.connect(self._on_item_clicked)
         layout.addWidget(self.list_widget, 1)
 
+        self.apply_theme(t)
         self.input_edit.setFocus()
 
     def _on_text_changed(self, text: str) -> None:
@@ -264,10 +359,10 @@ class SearchStockDialog(QDialog):
         self.status_label.setText(f"找到 {len(results)} 个结果（点击添加 / 再次点击移除）")
         for res in results:
             added = self._find_existing_secid(res) is not None or res.secid in self._pending_gn
-            suffix = "   ✓ 已添加（点击移除）" if added else ""
-            text = f"[{res.market}] {res.name}  ({res.code})  ·  {res.type_name}{suffix}"
+            text = f"[{res.market}] {res.name}  ({res.code})  ·  {res.type_name}"
             item = QListWidgetItem(text)
             item.setData(Qt.UserRole, res)
+            item.setData(Qt.UserRole + 1, added)
             self.list_widget.addItem(item)
 
     def _on_return_pressed(self) -> None:
@@ -288,12 +383,12 @@ class SearchStockDialog(QDialog):
             self._existing.discard(res.secid)
             if res.market == "板" and self._board_name_to_secid.get(res.name) == existing_sid:
                 self._board_name_to_secid.pop(res.name, None)
-            item.setText(f"[{res.market}] {res.name}  ({res.code})  ·  {res.type_name}")
+            item.setData(Qt.UserRole + 1, False)
             self.status_label.setText(f"已从自选移除「{res.name}」")
             self.stock_removed.emit(existing_sid)
             return
 
-        item.setText(f"[{res.market}] {res.name}  ({res.code})  ·  {res.type_name}   ✓ 已添加（点击移除）")
+        item.setData(Qt.UserRole + 1, True)
         info = {
             "secid": res.secid,
             "name": res.name,

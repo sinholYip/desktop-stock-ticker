@@ -35,7 +35,9 @@ def main() -> int:
     from PySide6.QtCore import Qt
     from PySide6.QtWidgets import QApplication, QProxyStyle, QStyle
 
+    from config import load_config
     from main_window import FloatingTickerWindow
+    from win11_theme import apply_app_theme, build_fluent_theme
 
     class _FastToolTipStyle(QProxyStyle):
         def styleHint(self, hint, option=None, widget=None, returnData=None):
@@ -50,19 +52,13 @@ def main() -> int:
     )
     app = QApplication(sys.argv)
     app.setStyle(_FastToolTipStyle(app.style()))
-    app.setStyleSheet(
-        """
-        QToolTip {
-            background-color: #18181D;
-            color: #F4F4F8;
-            border: 1px solid rgba(255, 255, 255, 0.22);
-            border-radius: 5px;
-            padding: 4px 8px;
-            font-family: 'Microsoft YaHei UI';
-            font-size: 11px;
-        }
-        """
+    cfg_init = load_config()
+    initial_theme = build_fluent_theme(
+        str(cfg_init.get("theme_mode", "system")),
+        str(cfg_init.get("backdrop_material", "acrylic")),
+        bool(cfg_init.get("follow_system_transparency", True)),
     )
+    apply_app_theme(initial_theme)
     app.setQuitOnLastWindowClosed(False)
     app.setApplicationName(APP_WINDOW_TITLE)
 

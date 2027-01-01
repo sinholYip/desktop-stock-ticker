@@ -79,7 +79,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "groups": copy.deepcopy(DEFAULT_GROUPS),
     "active_group_id": "cn",
     "auto_switch_group": True,  # 按交易时段自动切换分组（白天 A/港股，夜间美股）
-    "opacity": 0.86,
+    "theme_mode": "system",  # "system" | "dark" | "light"（默认跟随 Windows 11 系统主题）
+    "backdrop_material": "acrylic",  # "acrylic_clear" | "acrylic" | "acrylic_deep" | "mica" | "mica_alt" | "solid"
+    "follow_system_transparency": True,  # True: 系统关闭透明效果时自动降级为 WinUI 3 纯色
+    "opacity": 1.0,
     "always_on_top": False,
     "click_through": False,
     "edge_auto_hide": True,  # 拖到屏幕左/右/上边缘自动吸附并缩成极细暗条
@@ -227,6 +230,11 @@ def load_config() -> dict[str, Any]:
 
     if cfg.get("docked_edge") not in (None, "left", "right", "top"):
         cfg["docked_edge"] = None
+    if cfg.get("theme_mode") not in ("system", "dark", "light"):
+        cfg["theme_mode"] = "system"
+    if cfg.get("backdrop_material") not in ("acrylic_clear", "acrylic", "acrylic_deep", "mica", "mica_alt", "solid"):
+        cfg["backdrop_material"] = "acrylic"
+    cfg["follow_system_transparency"] = bool(cfg.get("follow_system_transparency", True))
     if cfg.get("anomaly_sensitivity") not in ("off", "ultra", "high", "medium", "low"):
         cfg["anomaly_sensitivity"] = "medium"
     if not bool(cfg.get("anomaly_sweep", True)):
