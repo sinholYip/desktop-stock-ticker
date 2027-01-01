@@ -2350,6 +2350,7 @@ class FloatingTickerWindow(QWidget):
         if self._edge_collapsed or self._edge_animating:
             self._expand_from_edge(animate=False)
         self._modal_open = True
+        dlg = None
         try:
             # 打开录制窗口前先暂停全局热键，避免录制已绑定按键时误触老板键/穿透
             if hasattr(self, "_hotkey_filter"):
@@ -2391,6 +2392,8 @@ class FloatingTickerWindow(QWidget):
                 self._register_hotkeys(saved_before)
         finally:
             self._active_dialog = None
+            if dlg is not None:
+                dlg.deleteLater()
             self._modal_open = False
             self._sync_hover_and_edge_after_popup()
 
@@ -3071,6 +3074,7 @@ class FloatingTickerWindow(QWidget):
 
     def _create_new_group(self) -> None:
         self._modal_open = True
+        dlg = None
         try:
             dlg = GroupNameDialog("新建分组", "", theme=self._theme, parent=self)
             self._active_dialog = dlg
@@ -3084,6 +3088,8 @@ class FloatingTickerWindow(QWidget):
                 self._switch_group(gid, manual=True)
         finally:
             self._active_dialog = None
+            if dlg is not None:
+                dlg.deleteLater()
             self._modal_open = False
             self._sync_hover_and_edge_after_popup()
 
@@ -3092,6 +3098,7 @@ class FloatingTickerWindow(QWidget):
         if target is None:
             return
         self._modal_open = True
+        dlg = None
         try:
             dlg = GroupNameDialog("重命名分组", str(target.get("name") or ""), theme=self._theme, parent=self)
             self._active_dialog = dlg
@@ -3106,6 +3113,8 @@ class FloatingTickerWindow(QWidget):
                 self._sync_tray_menu()
         finally:
             self._active_dialog = None
+            if dlg is not None:
+                dlg.deleteLater()
             self._modal_open = False
             self._sync_hover_and_edge_after_popup()
 
@@ -3644,6 +3653,7 @@ class FloatingTickerWindow(QWidget):
         if self._edge_collapsed or self._edge_animating:
             self._expand_from_edge(animate=False)
         self._modal_open = True
+        dlg = None
         try:
             cur_stocks = self.cfg.get("stocks", [])
             existing = {s["secid"] for s in cur_stocks}
@@ -3676,6 +3686,8 @@ class FloatingTickerWindow(QWidget):
             dlg.exec()
         finally:
             self._active_dialog = None
+            if dlg is not None:
+                dlg.deleteLater()
             self._modal_open = False
             self._rebuild_group_tabs()
             self._sync_tray_menu()

@@ -322,10 +322,12 @@ class SearchStockDialog(QDialog):
         self._debounce.start()
 
     def _track_worker(self, worker: QThread) -> None:
-        self._active_workers.add(worker)
+        active_workers = self._active_workers
+        active_workers.add(worker)
 
         def _cleanup(w: QThread = worker) -> None:
-            self._active_workers.discard(w)
+            # 只持有集合，不持有弹窗本身：弹窗关闭销毁后，仍在运行的搜索线程仍可安全完成清理。
+            active_workers.discard(w)
             _ORPHAN_SEARCH_WORKERS.discard(w)
             w.deleteLater()
 
