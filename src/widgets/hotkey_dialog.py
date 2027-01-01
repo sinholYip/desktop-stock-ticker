@@ -244,9 +244,10 @@ class HotkeySettingsDialog(QDialog):
         self._hint_label.setStyleSheet(
             f"color: {t.text_secondary}; font-size: 11px; font-family: {FONT_UI_FAMILY}; background: transparent;"
         )
+        self._rows_frame.setObjectName("HotkeyRowsFrame")
         self._rows_frame.setStyleSheet(
             f"""
-            QFrame {{
+            QFrame#HotkeyRowsFrame {{
                 background-color: {t.layer_bg};
                 border: 1px solid {t.layer_border};
                 border-radius: 8px;

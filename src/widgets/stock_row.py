@@ -248,13 +248,15 @@ class StockRowWidget(QWidget):
         left_layout.setSpacing(3)
 
         self.badge_label = QLabel(self._market, self.left_box)
+        self.badge_label.setObjectName("MarketBadge")
         self.badge_label.setAlignment(Qt.AlignCenter)
         self.badge_label.setFixedSize(15, 15)
         self._apply_badge_style(font_px=9)
 
         self.name_label = QLabel(self._name, self.left_box)
+        self.name_label.setObjectName("StockName")
         self.name_label.setFont(make_ui_font(11))
-        self.name_label.setStyleSheet(f"color: {self._theme.text_primary}; background: transparent;")
+        self.name_label.setStyleSheet(f"QLabel#StockName {{ color: {self._theme.text_primary}; background: transparent; }}")
 
         left_layout.addWidget(self.badge_label, 0, Qt.AlignVCenter)
         left_layout.addWidget(self.name_label, 1, Qt.AlignVCenter)
@@ -270,14 +272,16 @@ class StockRowWidget(QWidget):
         quote_layout.setSpacing(0)
 
         self.pct_label = QLabel("--", self.quote_box)
+        self.pct_label.setObjectName("StockPct")
         self.pct_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         self.pct_label.setFont(make_ui_font(11, QFont.Bold))
-        self.pct_label.setStyleSheet(f"color: {self._theme.market_flat}; background: transparent;")
+        self.pct_label.setStyleSheet(f"QLabel#StockPct {{ color: {self._theme.market_flat}; background: transparent; }}")
 
         self.price_label = QLabel("--", self.quote_box)
+        self.price_label.setObjectName("StockPrice")
         self.price_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         self.price_label.setFont(make_ui_font(10))
-        self.price_label.setStyleSheet(f"color: {self._theme.text_secondary}; background: transparent;")
+        self.price_label.setStyleSheet(f"QLabel#StockPrice {{ color: {self._theme.text_secondary}; background: transparent; }}")
 
         quote_layout.addWidget(self.pct_label)
         quote_layout.addWidget(self.price_label)
@@ -305,7 +309,7 @@ class StockRowWidget(QWidget):
         self._apply_row_stylesheet(dragging=self._is_dragging)
         self._apply_badge_style()
         self._apply_delete_btn_style(font_px=self._delete_font_px)
-        self.price_label.setStyleSheet(f"color: {theme.text_secondary}; background: transparent;")
+        self.price_label.setStyleSheet(f"QLabel#StockPrice {{ color: {theme.text_secondary}; background: transparent; }}")
         self.sparkline.set_theme(theme)
         self._sweep_overlay.apply_theme(theme)
         self._refresh_quote_labels()
@@ -396,12 +400,12 @@ class StockRowWidget(QWidget):
         else:
             fg, border = t.badge_fg, t.badge_border
         self.badge_label.setStyleSheet(
-            f"color: {fg}; background-color: {t.badge_bg}; "
+            f"QLabel#MarketBadge {{ color: {fg}; background-color: {t.badge_bg}; "
             f"border: 1px solid {border}; border-radius: 4px; padding: 0px; "
-            f"font-size: {px}px; font-weight: 600; font-family: {FONT_UI_FAMILY};"
+            f"font-size: {px}px; font-weight: 600; font-family: {FONT_UI_FAMILY}; }}"
         )
         if hasattr(self, "name_label"):
-            self.name_label.setStyleSheet(f"color: {t.text_primary}; background: transparent;")
+            self.name_label.setStyleSheet(f"QLabel#StockName {{ color: {t.text_primary}; background: transparent; }}")
 
     def _compute_scale_metrics(self, row_height: int, window_width: int) -> dict:
         """统一计算行内像素级字号与尺寸，保证测量与排版 100% 一致且在 165px 极窄下依然锐利清晰。"""
@@ -643,7 +647,7 @@ class StockRowWidget(QWidget):
         self.pct_label.setText(f"{sign}{q.change_pct:.2f}%")
         if color != self._last_pct_color:
             self._last_pct_color = color
-            self.pct_label.setStyleSheet(f"color: {color}; background: transparent;")
+            self.pct_label.setStyleSheet(f"QLabel#StockPct {{ color: {color}; background: transparent; }}")
 
         self.price_label.setText(f"{q.price:.{dec}f}")
 

@@ -7,7 +7,7 @@ from dataclasses import dataclass
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor, QFont, QPalette
-from PySide6.QtWidgets import QApplication, QMenu, QWidget
+from PySide6.QtWidgets import QApplication, QMenu, QToolTip, QWidget
 
 FONT_UI_FAMILY = "'Microsoft YaHei UI', 'Segoe UI Variable Text', 'Segoe UI'"
 FONT_UI_PRIMARY = "Microsoft YaHei UI"
@@ -686,6 +686,7 @@ def tooltip_qss(theme: FluentTheme) -> str:
             padding: 5px 9px;
             font-family: {FONT_UI_FAMILY};
             font-size: 11px;
+            font-weight: 400;
         }}
     """
 
@@ -877,10 +878,14 @@ def apply_app_theme(theme: FluentTheme) -> None:
     qss = tooltip_qss(theme)
     if app.styleSheet() != qss:
         app.setStyleSheet(qss)
+    QToolTip.setFont(make_ui_font(11, QFont.Normal))
     pal = app.palette()
     pal.setColor(QPalette.Highlight, QColor(theme.selected_text_bg))
     pal.setColor(QPalette.HighlightedText, QColor(theme.selected_text_fg))
+    pal.setColor(QPalette.ToolTipBase, QColor(44, 44, 46) if theme.is_dark else QColor(252, 252, 252))
+    pal.setColor(QPalette.ToolTipText, QColor(theme.text_primary))
     app.setPalette(pal)
+    QToolTip.setPalette(pal)
 
 
 # ---- Windows 11 DWM 真实毛玻璃 / 云母材质与宿主管理 ----

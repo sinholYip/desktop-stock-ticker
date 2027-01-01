@@ -500,8 +500,30 @@ def _get_user32():
         user32.WindowFromPoint.restype = wintypes.HWND
         user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
         user32.GetAncestor.restype = wintypes.HWND
+        user32.IsWindowVisible.argtypes = [wintypes.HWND]
+        user32.IsWindowVisible.restype = wintypes.BOOL
+        user32.IsIconic.argtypes = [wintypes.HWND]
+        user32.IsIconic.restype = wintypes.BOOL
+        user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+        user32.ShowWindow.restype = wintypes.BOOL
+        user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+        user32.SetForegroundWindow.restype = wintypes.BOOL
         _WIN32_USER32_READY = True
     return user32
+
+
+def is_win32_window_actually_visible(hwnd: int) -> bool:
+    """检查窗口在 Win32 层是否真实可见且未被最小化（防止 Win+D 或隐藏宿主导致的 Qt/Win32 状态脱节）。"""
+    if sys.platform != "win32" or not hwnd:
+        return True
+    try:
+        from ctypes import wintypes
+
+        user32 = _get_user32()
+        h = wintypes.HWND(hwnd)
+        return bool(user32.IsWindowVisible(h)) and not bool(user32.IsIconic(h))
+    except Exception:
+        return True
 
 
 def is_win32_topmost(hwnd: int) -> bool:
@@ -614,15 +636,18 @@ def set_win32_topmost(hwnd: int, topmost: bool) -> None:
 
 
 def is_win32_window_obscured(hwnd: int) -> bool:
-    """判断可见窗口是否被其他窗口遮挡（避免未置顶时被其他程序盖住，点托盘图标反而将其隐藏）。"""
+    """判断可见窗口是否被其他窗口遮挡或已被最小化（避免未置顶时被其他程序盖住，点托盘图标反而将其隐藏）。"""
     if sys.platform != "win32" or not hwnd:
         return False
     try:
         from ctypes import wintypes
 
         user32 = _get_user32()
+        h_win = wintypes.HWND(hwnd)
+        if not user32.IsWindowVisible(h_win) or user32.IsIconic(h_win):
+            return True
         rc = wintypes.RECT()
-        if not user32.GetWindowRect(wintypes.HWND(hwnd), ctypes.byref(rc)):
+        if not user32.GetWindowRect(h_win, ctypes.byref(rc)):
             return False
         w = rc.right - rc.left
         h = rc.bottom - rc.top
@@ -635,6 +660,8 @@ def is_win32_window_obscured(hwnd: int) -> bool:
             (rc.right - w // 4, rc.top + h // 4),
             (rc.left + w // 4, rc.bottom - h // 4),
             (rc.right - w // 4, rc.bottom - h // 4),
+            (rc.left + w // 2, rc.top + 12),
+            (rc.left + w // 2, rc.bottom - 12),
         )
         covered = 0
         for px, py in pts:
@@ -642,7 +669,7 @@ def is_win32_window_obscured(hwnd: int) -> bool:
             root = user32.GetAncestor(hit, GA_ROOT) if hit else 0
             if int(root or 0) != int(hwnd):
                 covered += 1
-        return covered >= 3
+        return covered >= 2
     except Exception:
         return False
 
@@ -1022,6 +1049,12 @@ class FloatingTickerWindow(QWidget):
         self._edge_hide_timer.setInterval(self.EDGE_HIDE_DELAY_MS)
         self._edge_hide_timer.timeout.connect(self._try_collapse_to_edge)
 
+        # 托盘/老板键唤起非置顶窗口时，短暂保顶 180ms 跨越 Win11 托盘折叠弹窗关闭后的焦点回弹，再释放为普通最前
+        self._restore_topmost_release_timer = QTimer(self)
+        self._restore_topmost_release_timer.setSingleShot(True)
+        self._restore_topmost_release_timer.setInterval(180)
+        self._restore_topmost_release_timer.timeout.connect(self._release_temp_topmost_after_restore)
+
         self._anomaly_retract_timer = QTimer(self)
         self._anomaly_retract_timer.setSingleShot(True)
         self._anomaly_retract_timer.timeout.connect(self._try_retract_after_anomaly)
@@ -1125,9 +1158,10 @@ class FloatingTickerWindow(QWidget):
             {scrollbar_qss(t, width=4)}
             """
         )
+        self.empty_label.setObjectName("EmptyLabel")
         self.empty_label.setStyleSheet(
-            f"color: {t.text_secondary}; font-size: 11px; font-family: {FONT_UI_FAMILY}; "
-            f"background-color: {t.layer_bg}; border: 1px solid {t.layer_border}; border-radius: 8px;"
+            f"QLabel#EmptyLabel {{ color: {t.text_secondary}; font-size: 11px; font-family: {FONT_UI_FAMILY}; "
+            f"background-color: {t.layer_bg}; border: 1px solid {t.layer_border}; border-radius: 8px; }}"
         )
         self.sse_bar.setStyleSheet(
             f"""
@@ -1138,7 +1172,8 @@ class FloatingTickerWindow(QWidget):
             }}
             """
         )
-        self.sse_title_label.setStyleSheet(f"color: {t.text_primary}; background: transparent;")
+        self.sse_title_label.setObjectName("SseTitle")
+        self.sse_title_label.setStyleSheet(f"QLabel#SseTitle {{ color: {t.text_primary}; background: transparent; }}")
         self.sse_sparkline.set_theme(t)
 
     def _build_current_theme(self) -> FluentTheme:
@@ -1246,7 +1281,8 @@ class FloatingTickerWindow(QWidget):
         header_layout.setSpacing(2)
 
         self.group_bar = QWidget(self.header_bar)
-        self.group_bar.setStyleSheet("background: transparent;")
+        self.group_bar.setObjectName("GroupBar")
+        self.group_bar.setStyleSheet("QWidget#GroupBar { background: transparent; }")
         self._group_bar_layout = QHBoxLayout(self.group_bar)
         self._group_bar_layout.setContentsMargins(0, 0, 0, 0)
         self._group_bar_layout.setSpacing(2)
@@ -1305,10 +1341,12 @@ class FloatingTickerWindow(QWidget):
         self.scroll_area.setWidgetResizable(True)
         self.scroll_area.setFrameShape(QFrame.NoFrame)
         self.scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self.scroll_area.viewport().setStyleSheet("background: transparent;")
+        self.scroll_area.viewport().setObjectName("ListViewport")
+        self.scroll_area.viewport().setStyleSheet("QWidget#ListViewport { background: transparent; }")
 
         self.list_container = QWidget()
-        self.list_container.setStyleSheet("background: transparent;")
+        self.list_container.setObjectName("ListContainer")
+        self.list_container.setStyleSheet("QWidget#ListContainer { background: transparent; }")
         self.rows_layout = QVBoxLayout(self.list_container)
         self.rows_layout.setContentsMargins(2, 2, 2, 2)
         self.rows_layout.setSpacing(2)
@@ -1337,11 +1375,13 @@ class FloatingTickerWindow(QWidget):
         sse_label_col_layout.setSpacing(0)
 
         self.sse_title_label = QLabel("两市额", self.sse_left_box)
+        self.sse_title_label.setObjectName("SseTitle")
         self.sse_title_label.setFont(make_ui_font(11, QFont.Medium))
 
         self.sse_diff_label = QLabel("--", self.sse_left_box)
+        self.sse_diff_label.setObjectName("SseDiff")
         self.sse_diff_label.setFont(make_ui_font(10, QFont.Normal))
-        self.sse_diff_label.setStyleSheet(f"color: {self._theme.text_secondary}; background: transparent;")
+        self.sse_diff_label.setStyleSheet(f"QLabel#SseDiff {{ color: {self._theme.text_secondary}; background: transparent; }}")
 
         sse_label_col_layout.addWidget(self.sse_title_label)
         sse_label_col_layout.addWidget(self.sse_diff_label)
@@ -1357,14 +1397,16 @@ class FloatingTickerWindow(QWidget):
         sse_right_layout.setSpacing(0)
 
         self.sse_amt_label = QLabel("--", self.sse_right_box)
+        self.sse_amt_label.setObjectName("SseAmt")
         self.sse_amt_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         self.sse_amt_label.setFont(make_ui_font(11, QFont.Bold))
-        self.sse_amt_label.setStyleSheet(f"color: {self._theme.sse_amt_hex}; background: transparent;")
+        self.sse_amt_label.setStyleSheet(f"QLabel#SseAmt {{ color: {self._theme.sse_amt_hex}; background: transparent; }}")
 
         self.sse_pred_label = QLabel("预--", self.sse_right_box)
+        self.sse_pred_label.setObjectName("SsePred")
         self.sse_pred_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         self.sse_pred_label.setFont(make_ui_font(10, QFont.Normal))
-        self.sse_pred_label.setStyleSheet(f"color: {self._theme.sse_pred_hex}; background: transparent;")
+        self.sse_pred_label.setStyleSheet(f"QLabel#SsePred {{ color: {self._theme.sse_pred_hex}; background: transparent; }}")
 
         sse_right_layout.addWidget(self.sse_amt_label)
         sse_right_layout.addWidget(self.sse_pred_label)
@@ -2086,37 +2128,119 @@ class FloatingTickerWindow(QWidget):
         self._hovered = False
         if hasattr(self, "_edge_hide_timer"):
             self._edge_hide_timer.stop()
+        if hasattr(self, "_restore_topmost_release_timer"):
+            self._restore_topmost_release_timer.stop()
         self.hide()
+
+    def _release_temp_topmost_after_restore(self) -> None:
+        """托盘唤起 180ms 后释放临时置顶，使非 Pin 窗口稳停在普通窗口最前而不残留置顶状态。"""
+        if not self.isVisible():
+            return
+        if not self._should_stay_topmost():
+            set_win32_topmost(int(self.winId()), False)
+
+    def _ensure_expanded_on_screen(self) -> None:
+        """确保展开态窗口严格落在某块当前连接的屏幕可用区域内，防止副屏断开或缩放变化后跑出屏幕打不开。"""
+        fg = self.frameGeometry()
+        screens = QApplication.screens()
+        if any(s.availableGeometry().intersects(fg.adjusted(10, 10, -10, -10)) for s in screens):
+            return
+        primary = QApplication.primaryScreen()
+        if primary is None:
+            return
+        avail = primary.availableGeometry()
+        w = max(self.MIN_WIDTH, min(self.MAX_WIDTH, self.width()))
+        h = max(self.MIN_HEIGHT, min(self.MAX_HEIGHT, self.height()))
+        self.resize(w, h)
+        self.move(avail.right() - w - 16, avail.bottom() - h - 16)
+        self._expanded_geom = QRect(self.geometry())
 
     def _activate_from_external(self, animate: bool = False) -> None:
         self._cancel_anomaly_auto_expand(clear_pending=True)
         if hasattr(self, "_edge_hide_timer"):
             self._edge_hide_timer.stop()
+        if hasattr(self, "_restore_topmost_release_timer"):
+            self._restore_topmost_release_timer.stop()
         if hasattr(self, "_edge_anim") and self._edge_anim.state() == QVariantAnimation.Running:
             self._edge_anim.stop()
             self._edge_animating = False
 
-        was_hidden = not self.isVisible()
-        if was_hidden:
+        hwnd = int(self.winId())
+        was_hidden = (not self.isVisible()) or (not is_win32_window_actually_visible(hwnd))
+        if self.isMinimized() or (self.windowState() & Qt.WindowMinimized):
+            self.setWindowState(self.windowState() & ~Qt.WindowMinimized)
+            self.showNormal()
+        elif was_hidden:
             self.show()
 
-        # 从隐藏状态恢复或卡片处于折叠/隐藏状态时，同步原子还原主卡片几何与可见性，杜绝卡在 5px 暗条或空白态
-        if self._edge_collapsed or self._edge_animating or not self.card.isVisible():
+        if sys.platform == "win32" and hwnd:
+            try:
+                from ctypes import wintypes
+
+                SW_RESTORE = 9
+                SW_SHOW = 5
+                user32 = _get_user32()
+                if user32.IsIconic(wintypes.HWND(hwnd)):
+                    user32.ShowWindow(wintypes.HWND(hwnd), SW_RESTORE)
+                elif not user32.IsWindowVisible(wintypes.HWND(hwnd)):
+                    user32.ShowWindow(wintypes.HWND(hwnd), SW_SHOW)
+            except Exception:
+                pass
+
+        # 从隐藏状态恢复、处于折叠态或几何异常缩小时，同步原子还原主卡片几何与可见性，杜绝卡在 5px 暗条或空白态
+        needs_card_restore = (
+            self._edge_collapsed
+            or self._edge_animating
+            or not self.card.isVisible()
+            or self.width() < self.MIN_WIDTH
+            or self.height() < self.MIN_HEIGHT
+        )
+        if needs_card_restore:
             self._expand_from_edge(animate=(animate and not was_hidden))
-            if not self.card.isVisible() and not self._edge_animating:
-                target = QRect(self._expanded_geom) if self._expanded_geom.width() >= self.MIN_WIDTH else QRect(self.geometry())
+            if (
+                not self.card.isVisible()
+                or self.width() < self.MIN_WIDTH
+                or self.height() < self.MIN_HEIGHT
+            ) and not self._edge_animating:
+                target = QRect(self._expanded_geom)
+                if target.width() < self.MIN_WIDTH or target.height() < self.MIN_HEIGHT:
+                    target = QRect(
+                        self.x(),
+                        self.y(),
+                        max(self.MIN_WIDTH, int(self.cfg.get("window_width", 200))),
+                        max(self.MIN_HEIGHT, int(self.cfg.get("window_height") or 220)),
+                    )
                 self._finish_expand_show_card(target)
 
-        # 确保窗口位于有效屏幕内，并实时重新检测是否贴靠屏幕外边缘
+        self._ensure_expanded_on_screen()
+
+        # 实时重新检测是否贴靠屏幕外边缘
         if bool(self.cfg.get("edge_auto_hide", True)):
             detected = self._detect_dockable_edge(self.frameGeometry())
             if detected:
                 self._docked_edge = detected
 
-        self._expand_grace_until = time.monotonic() + 0.35
+        if self._uses_dwm:
+            prepare_backdrop_widget(self)
+            self._apply_backdrop()
+
+        self._expand_grace_until = time.monotonic() + 0.45
         self.raise_()
-        self._sync_window_topmost()
-        raise_win32_window(int(self.winId()), self._should_stay_topmost(), force_front=True)
+        self.activateWindow()
+
+        # 托盘点击/老板键唤起时先短暂保顶 180ms，彻底跨越 Win11 托盘折叠弹窗关闭后焦点回弹把窗口盖住的问题
+        hwnd = int(self.winId())
+        set_win32_topmost(hwnd, True)
+        if sys.platform == "win32" and hwnd:
+            try:
+                from ctypes import wintypes
+
+                _get_user32().SetForegroundWindow(wintypes.HWND(hwnd))
+            except Exception:
+                pass
+        if not self._should_stay_topmost() and hasattr(self, "_restore_topmost_release_timer"):
+            self._restore_topmost_release_timer.start(180)
+        self.repaint()
 
         # 若窗口贴靠在屏幕边缘且未置顶，弹出展示 1 秒后自动检测并收起至侧边栏（鼠标移入窗口则立即暂停收起）
         if (
@@ -2211,26 +2335,43 @@ class FloatingTickerWindow(QWidget):
             self._activate_from_external(animate=False)
             return
         if reason == QSystemTrayIcon.Trigger:
-            if now - self._last_tray_action_ts < 0.18:
+            hwnd = int(self.winId())
+            hidden_or_collapsed = (
+                not self.isVisible()
+                or not is_win32_window_actually_visible(hwnd)
+                or self._edge_collapsed
+                or self._edge_animating
+                or not self.card.isVisible()
+            )
+            # 窗口处于隐藏/折叠态时绝不防抖拦截，保证点一下托盘 100% 立即弹出
+            if not hidden_or_collapsed and now - self._last_tray_action_ts < 0.25:
                 return
             self._last_tray_action_ts = now
             self._toggle_from_tray()
 
     def _toggle_from_tray(self) -> None:
-        """托盘图标/菜单点击显隐：隐藏、贴边折叠或被其他窗口遮挡时一律提到最前显示，仅在完全可见且未被遮挡时隐藏。"""
+        """托盘图标/菜单点击显隐：隐藏、最小化、贴边折叠或被其他窗口遮挡时一律提到最前显示，仅在完全可见且未被遮挡时隐藏。"""
+        hwnd = int(self.winId())
         if (
             not self.isVisible()
+            or not is_win32_window_actually_visible(hwnd)
             or self._edge_collapsed
             or self._edge_animating
             or not self.card.isVisible()
-            or is_win32_window_obscured(int(self.winId()))
+            or self.width() < self.MIN_WIDTH
+            or is_win32_window_obscured(hwnd)
         ):
             self._activate_from_external(animate=False)
         else:
             self._hide_to_tray()
 
     def toggle_visibility(self) -> None:
-        if self.isVisible() and not is_win32_window_obscured(int(self.winId())):
+        hwnd = int(self.winId())
+        if (
+            self.isVisible()
+            and is_win32_window_actually_visible(hwnd)
+            and not is_win32_window_obscured(hwnd)
+        ):
             if self._edge_collapsed or self._edge_animating:
                 self._expand_from_edge(animate=False)
             self._hide_to_tray()
@@ -3326,12 +3467,12 @@ class FloatingTickerWindow(QWidget):
     def _apply_sse_label_colors(self, amt_color: str, pred_color: str, diff_color: str | None = None) -> None:
         prev_amt, prev_pred, prev_diff = self._last_sse_colors
         if amt_color != prev_amt:
-            self.sse_amt_label.setStyleSheet(f"color: {amt_color}; background: transparent;")
+            self.sse_amt_label.setStyleSheet(f"QLabel#SseAmt {{ color: {amt_color}; background: transparent; }}")
         if pred_color != prev_pred:
-            self.sse_pred_label.setStyleSheet(f"color: {pred_color}; background: transparent;")
+            self.sse_pred_label.setStyleSheet(f"QLabel#SsePred {{ color: {pred_color}; background: transparent; }}")
         next_diff = prev_diff
         if diff_color is not None and diff_color != prev_diff:
-            self.sse_diff_label.setStyleSheet(f"color: {diff_color}; background: transparent;")
+            self.sse_diff_label.setStyleSheet(f"QLabel#SseDiff {{ color: {diff_color}; background: transparent; }}")
             next_diff = diff_color
         self._last_sse_colors = (amt_color, pred_color, next_diff)
 
@@ -4038,10 +4179,10 @@ class FloatingTickerWindow(QWidget):
             self._theme_poll_timer.stop()
         if hasattr(self, "_edge_hide_timer"):
             self._edge_hide_timer.stop()
+        if hasattr(self, "_restore_topmost_release_timer"):
+            self._restore_topmost_release_timer.stop()
         if hasattr(self, "_edge_cursor_poll"):
             self._edge_cursor_poll.stop()
-        if hasattr(self, "_theme_poll_timer"):
-            self._theme_poll_timer.stop()
         if hasattr(self, "_edge_anim") and self._edge_anim.state() == QVariantAnimation.Running:
             self._edge_anim.stop()
             self._edge_animating = False
@@ -4204,10 +4345,10 @@ class FloatingTickerWindow(QWidget):
             self._theme_poll_timer.stop()
         if hasattr(self, "_edge_hide_timer"):
             self._edge_hide_timer.stop()
+        if hasattr(self, "_restore_topmost_release_timer"):
+            self._restore_topmost_release_timer.stop()
         if hasattr(self, "_edge_cursor_poll"):
             self._edge_cursor_poll.stop()
-        if hasattr(self, "_theme_poll_timer"):
-            self._theme_poll_timer.stop()
         self._cancel_anomaly_auto_expand(clear_pending=True)
         if hasattr(self, "_hotkey_filter"):
             self._hotkey_filter.unregister_all()
