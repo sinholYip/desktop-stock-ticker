@@ -8,6 +8,7 @@ from datetime import datetime
 
 from PySide6.QtCore import (
     QEasingCurve,
+    QDateTime,
     QEvent,
     QPoint,
     QPointF,
@@ -17,6 +18,7 @@ from PySide6.QtCore import (
     Qt,
     QThread,
     QTimer,
+    QTimeZone,
     QVariantAnimation,
     Signal,
 )
@@ -102,6 +104,28 @@ _ADD_ICON_CACHE: dict[tuple[tuple, bool], QIcon] = {}
 _REFRESH_ICON_CACHE: dict[tuple[tuple, bool], QIcon] = {}
 _HIDE_ICON_CACHE: dict[tuple[tuple, bool], QIcon] = {}
 _CHEVRON_ICON_CACHE: dict[tuple[tuple, bool], QIcon] = {}
+
+
+_NEW_YORK = QTimeZone(b"America/New_York")
+_CHINA = QTimeZone(8 * 3600)
+
+
+def _open_markets(now: QDateTime) -> set[str]:
+    """常规交易时段，按交易所当地时间计算，不含特殊休市日。"""
+    cn = now.toTimeZone(_CHINA)
+    us = now.toTimeZone(_NEW_YORK)
+    markets = set()
+    if cn.date().dayOfWeek() <= 5:
+        hm = cn.time().hour() * 100 + cn.time().minute()
+        if 930 <= hm < 1130 or 1300 <= hm < 1500:
+            markets.add("A")
+        if 930 <= hm < 1200 or 1300 <= hm < 1600:
+            markets.add("港")
+    if us.isValid() and us.date().dayOfWeek() <= 5:
+        hm = us.time().hour() * 100 + us.time().minute()
+        if 930 <= hm < 1600:
+            markets.add("美")
+    return markets
 
 
 class QuoteFetchWorker(QThread):
@@ -984,6 +1008,7 @@ class FloatingTickerWindow(QWidget):
         self._turnover_cache: MarketTurnover | None = None
         self._worker: QuoteFetchWorker | None = None
         self._pending_refresh: bool = False
+        self._pending_manual: bool = False
         self._pending_force_full: bool = False
         self._tray_menu: QMenu | None = None
         self._hovered: bool = False
@@ -1086,6 +1111,7 @@ class FloatingTickerWindow(QWidget):
 
         # 定时刷新行情
         self._timer = QTimer(self)
+        self._timer.setTimerType(Qt.PreciseTimer)
         self._timer.timeout.connect(self._on_refresh_timer)
         self._restart_timer()
 
@@ -1330,7 +1356,7 @@ class FloatingTickerWindow(QWidget):
         self.btn_mode.setChecked(bool(self.cfg.get("minimal_mode", True)))
         self.btn_mode.setIconSize(QSize(12, 12))
         self.btn_refresh = self._make_icon_btn(
-            "", "立即刷新：手动拉取最新分时走势与行情", lambda: self.refresh_quotes(force_full=True)
+            "", "立即刷新：手动拉取最新分时走势与行情", lambda: self.refresh_quotes(force_full=True, manual=True)
         )
         self.btn_refresh.setIconSize(QSize(12, 12))
         self.btn_menu = QPushButton("", self.header_bar)
@@ -2513,7 +2539,7 @@ class FloatingTickerWindow(QWidget):
         menu.addMenu(grp_menu)
 
         act_refresh = QAction("立即刷新行情", menu)
-        act_refresh.triggered.connect(lambda: self.refresh_quotes(force_full=True))
+        act_refresh.triggered.connect(lambda: self.refresh_quotes(force_full=True, manual=True))
         menu.addAction(act_refresh)
 
         menu.addSeparator()
@@ -3447,6 +3473,7 @@ class FloatingTickerWindow(QWidget):
         self.cfg["show_sse_volume"] = new_val
         save_config(self.cfg)
         self.sse_bar.setVisible(new_val)
+        self._restart_timer()
         if not self._manual_height:
             self._auto_fit_height()
         self._apply_responsive_layout()
@@ -3557,39 +3584,22 @@ class FloatingTickerWindow(QWidget):
         pred_color = t.sse_pred_stealth_hex if stealth_dimmed else t.sse_pred_hex
         self._apply_sse_label_colors(amt_color, pred_color)
 
-    def _is_market_idle(self) -> bool:
-        """按当前分组内各市场独立判断交易时段（覆盖 A 股午间休市 11:32–12:58 与港股闭市后休眠）。"""
-        now = datetime.now()
-        wd = now.weekday()  # 0=Mon .. 5=Sat, 6=Sun
-        hm = now.hour * 60 + now.minute
-
-        # 周六 05:30 后至周一 08:55 前，全球 A/港/美股均休市
-        if (wd == 5 and hm >= 330) or wd == 6 or (wd == 0 and hm < 535):
-            return True
-
-        stocks = self.cfg.get("stocks", [])
-        show_sse = bool(self.cfg.get("show_sse_volume", True))
-
-        has_cn = show_sse or any(s.get("market") not in ("港", "美") for s in stocks)
-        has_hk = any(s.get("market") == "港" for s in stocks)
-        has_us = any(s.get("market") == "美" for s in stocks)
-
-        # A股/板块/ETF/指数：周一至周五 09:10-11:32 & 12:58-15:10（自动避开午间休市！）
-        is_cn_open = wd <= 4 and ((550 <= hm <= 692) or (778 <= hm <= 910))
-        # 港股：周一至周五 09:00-12:05 & 12:55-16:15
-        is_hk_open = wd <= 4 and ((540 <= hm <= 725) or (775 <= hm <= 975))
-        # 美股（兼容冬/夏令时及盘前盘后）：周一至周五 20:30 后，或周二至周六 05:15 前
-        is_us_open = (wd <= 4 and hm >= 1230) or (1 <= wd <= 5 and hm <= 315)
-
-        if (has_cn and is_cn_open) or (has_hk and is_hk_open) or (has_us and is_us_open):
-            return False
-        return True
+    def _refresh_targets(self, manual: bool = False) -> tuple[list[dict], bool]:
+        stocks = list(self.cfg.get("stocks", []))
+        turnover = bool(self.cfg.get("show_sse_volume", True))
+        if manual:
+            return stocks, turnover
+        opened = _open_markets(QDateTime.currentDateTime())
+        # 指数、ETF 和板块等沿用 A 股时段。
+        active = [s for s in stocks if (s.get("market") if s.get("market") in ("港", "美") else "A") in opened]
+        return active, turnover and "A" in opened
 
     def _effective_refresh_ms(self) -> int:
-        sec = max(2, int(self.cfg.get("refresh_seconds", 5)))
-        if self._is_market_idle():
-            sec = max(sec, 60)
-        return sec * 1000
+        stocks, turnover = self._refresh_targets()
+        if stocks or turnover:
+            return max(2, int(self.cfg.get("refresh_seconds", 5))) * 1000
+        # 休市时仅在下一整分钟检查本地时间和分组，开盘时立即恢复。
+        return 60_000 - QDateTime.currentMSecsSinceEpoch() % 60_000
 
     def _restart_timer(self) -> None:
         if not self.isVisible() and not self._initializing:
@@ -3811,15 +3821,17 @@ class FloatingTickerWindow(QWidget):
             return True
         return False
 
-    def refresh_quotes(self, force_full: bool = False) -> None:
-        stocks = list(self.cfg.get("stocks", []))
-        fetch_turnover = bool(self.cfg.get("show_sse_volume", True))
+    def refresh_quotes(self, force_full: bool = False, *, manual: bool = False) -> None:
+        if not manual and not self.isVisible():
+            return
+        stocks, fetch_turnover = self._refresh_targets(manual)
         if not stocks and not fetch_turnover:
             return
         if self._worker is not None:
             # 只要已有未完成清理的 worker（含刚结束但 finished 信号尚在队列中的过渡态），统一排队等其清理完再补刷，
             # 彻底杜绝旧 worker 的 finished 信号误删正在运行的新 worker（QThread crash）
             self._pending_refresh = True
+            self._pending_manual |= manual
             self._pending_force_full = self._pending_force_full or force_full
             return
         full_trend = force_full or self._should_full_trend_refresh(stocks, fetch_turnover)
@@ -4115,11 +4127,13 @@ class FloatingTickerWindow(QWidget):
             target.deleteLater()
         if target is self._worker:
             self._worker = None
-        if self._pending_refresh and self._worker is None and self.isVisible():
+        if self._pending_refresh and self._worker is None:
             pending_full = self._pending_force_full
+            manual = self._pending_manual
             self._pending_refresh = False
             self._pending_force_full = False
-            self.refresh_quotes(force_full=pending_full)
+            self._pending_manual = False
+            self.refresh_quotes(force_full=pending_full, manual=manual)
 
     # ---- 8 方向自由缩放边框 + 拖拽移动 + 响应式 resizeEvent ----
 
