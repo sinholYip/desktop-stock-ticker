@@ -131,6 +131,9 @@ class _SearchWorker(QThread):
         self.finished_with_results.emit(self._req_id, results)
 
 
+_ORPHAN_SEARCH_WORKERS: set[QThread] = set()
+
+
 class SearchStockDialog(QDialog):
     """A股 / 港股 / 美股 统一搜索添加/管理弹窗"""
 
@@ -155,6 +158,7 @@ class SearchStockDialog(QDialog):
         self._pending_gn: set[str] = set()
         self._group_name = group_name.strip()
         self._req_seq = 0
+        self._closing = False
         self._active_workers: set[QThread] = set()
         self._drag_pos: QPoint | None = None
 
@@ -310,6 +314,7 @@ class SearchStockDialog(QDialog):
     def _on_text_changed(self, text: str) -> None:
         if not text.strip():
             self._debounce.stop()
+            self._req_seq += 1
             self.list_widget.clear()
             self.status_label.setText("支持搜索同花顺行业/概念板块、A股、ETF、指数、港股、美股")
             return
@@ -319,13 +324,16 @@ class SearchStockDialog(QDialog):
     def _track_worker(self, worker: QThread) -> None:
         self._active_workers.add(worker)
 
-        def _cleanup() -> None:
-            self._active_workers.discard(worker)
-            worker.deleteLater()
+        def _cleanup(w: QThread = worker) -> None:
+            self._active_workers.discard(w)
+            _ORPHAN_SEARCH_WORKERS.discard(w)
+            w.deleteLater()
 
         worker.finished.connect(_cleanup)
 
     def _trigger_search(self) -> None:
+        if self._closing:
+            return
         kw = self.input_edit.text().strip()
         if not kw:
             return
@@ -350,7 +358,7 @@ class SearchStockDialog(QDialog):
         return None
 
     def _on_search_finished(self, req_id: int, results: list[SearchResult]) -> None:
-        if req_id != self._req_seq:
+        if self._closing or req_id != self._req_seq or not self.input_edit.text().strip():
             return
         self.list_widget.clear()
         if not results:
@@ -419,17 +427,34 @@ class SearchStockDialog(QDialog):
             self.status_label.setText(f"已添加「{res.name}」")
             self.stock_added.emit(info)
 
-    def closeEvent(self, event) -> None:  # noqa: N802
+    def _shutdown_pending(self) -> None:
+        """关闭或 Esc/reject 取消弹窗时停止防抖定时器，仅断开业务信号、保留 finished 清理链避免线程泄漏。"""
+        self._closing = True
         self._debounce.stop()
-        # 断开信号并保持未完成线程存活至自然结束，避免 QDialog 销毁导致 Qt 崩溃
+        self._req_seq += 1
         for worker in list(self._active_workers):
-            try:
-                worker.blockSignals(True)
-            except Exception:
-                pass
+            for sig_name in ("finished_with_results", "resolved"):
+                sig = getattr(worker, sig_name, None)
+                if sig is not None:
+                    try:
+                        sig.disconnect()
+                    except Exception:
+                        pass
+            if worker.isRunning():
+                _ORPHAN_SEARCH_WORKERS.add(worker)
+            self._active_workers.discard(worker)
+
+    def done(self, result: int) -> None:
+        self._shutdown_pending()
+        super().done(result)
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        self._shutdown_pending()
         super().closeEvent(event)
 
     def _on_board_resolved(self, orig_secid: str, info: dict) -> None:
+        if self._closing:
+            return
         self._pending_gn.discard(orig_secid)
         real_sid = info["secid"]
         self._gn_to_real_secid[orig_secid] = real_sid

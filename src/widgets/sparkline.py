@@ -327,7 +327,8 @@ class SparklineWidget(QWidget):
         painter.end()
 
     def _paint_crosshair(self, painter: QPainter, dpr: float) -> None:
-        assert self._plot_geom is not None
+        if self._plot_geom is None:
+            return
         pad_x, pad_y, w, h, low_v, span, denom = self._plot_geom
         idx = min(max(0, self._hover_idx), len(self._prices) - 1)
         val = self._prices[idx]

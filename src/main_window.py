@@ -3170,7 +3170,8 @@ class FloatingTickerWindow(QWidget):
             return
         if not self._can_edge_collapse():
             return
-        assert self._docked_edge is not None
+        if self._docked_edge is None:
+            return
         self._edge_anim.stop()
         self._snap_to_edge(self._docked_edge)
         start_rect = QRect(self.geometry())
@@ -3428,6 +3429,7 @@ class FloatingTickerWindow(QWidget):
         self._sync_tray_menu()
 
     def toggle_always_on_top(self) -> None:
+        was_visible = self.isVisible()
         new_val = not bool(self.cfg.get("always_on_top", False))
         self.cfg["always_on_top"] = new_val
         save_config(self.cfg)
@@ -3435,28 +3437,32 @@ class FloatingTickerWindow(QWidget):
         if new_val:
             self._cancel_anomaly_auto_expand()
             self._edge_hide_timer.stop()
-            if self._edge_collapsed or self._edge_animating:
+            if was_visible and (self._edge_collapsed or self._edge_animating):
                 self._expand_from_edge(animate=False)
 
-        self.setWindowFlag(Qt.WindowStaysOnTopHint, new_val)
         pos = self.pos()
+        self.setWindowFlag(Qt.WindowStaysOnTopHint, new_val)
         self.move(pos)
-        self.show()
-        self._apply_backdrop()
-        self._sync_window_topmost()
-        if new_val:
-            self.raise_()
-            self._pin_timer.start()
+        if was_visible:
+            self.show()
+            self._apply_backdrop()
+            self._sync_window_topmost()
+            if new_val:
+                self.raise_()
+                self._pin_timer.start()
+            else:
+                self._pin_timer.stop()
         else:
             self._pin_timer.stop()
 
         if self.cfg.get("click_through", False):
-            self._apply_click_through(True)
+            self._apply_click_through(True, notify=False)
         self._last_toolbar_state = None
         self._update_pin_button_style(muted=not self._hovered)
         self._sync_tray_menu()
         if (
-            not new_val
+            was_visible
+            and not new_val
             and bool(self.cfg.get("edge_auto_hide", True))
             and self._docked_edge
             and not self._edge_collapsed
@@ -3761,8 +3767,9 @@ class FloatingTickerWindow(QWidget):
         fetch_turnover = bool(self.cfg.get("show_sse_volume", True))
         if not stocks and not fetch_turnover:
             return
-        if self._worker is not None and self._worker.isRunning():
-            # 若后台正在刷新（例如用户连续添加多个标的或切换分组），排队等待完成后立即补刷，绝不静默丢弃
+        if self._worker is not None:
+            # 只要已有未完成清理的 worker（含刚结束但 finished 信号尚在队列中的过渡态），统一排队等其清理完再补刷，
+            # 彻底杜绝旧 worker 的 finished 信号误删正在运行的新 worker（QThread crash）
             self._pending_refresh = True
             self._pending_force_full = self._pending_force_full or force_full
             return
@@ -3776,7 +3783,7 @@ class FloatingTickerWindow(QWidget):
             parent=self,
         )
         worker.quotes_ready.connect(self._on_quotes_ready)
-        worker.finished.connect(self._on_worker_finished)
+        worker.finished.connect(lambda w=worker: self._on_worker_finished(w))
         self._worker = worker
         worker.start()
 
@@ -3797,7 +3804,10 @@ class FloatingTickerWindow(QWidget):
                 full_day_scale=full_day,
                 stealth_dimmed=stealth_dimmed,
             )
-            self.sse_bar.setToolTip("两市市场成交额\n等待行情数据…")
+            wait_tip = "两市市场成交额\n等待行情数据…"
+            self.sse_bar.setToolTip("")
+            self.sse_left_box.setToolTip(wait_tip)
+            self.sse_right_box.setToolTip(wait_tip)
             return
 
         def _compact_amt(val: float) -> str:
@@ -3862,6 +3872,7 @@ class FloatingTickerWindow(QWidget):
             f"图例：亮白线=今日累计  灰线=昨日累计  灰白虚线=全天预计\n"
             f"更新时间：{turnover.updated_at}"
         )
+        self.sse_bar.setToolTip("")
         self.sse_left_box.setToolTip(sse_tip)
         self.sse_right_box.setToolTip(sse_tip)
 
@@ -4049,11 +4060,13 @@ class FloatingTickerWindow(QWidget):
         if name_updated:
             save_config(self.cfg)
 
-    def _on_worker_finished(self) -> None:
-        if self._worker is not None:
-            self._worker.deleteLater()
+    def _on_worker_finished(self, worker: QuoteFetchWorker | None = None) -> None:
+        target = worker if worker is not None else self._worker
+        if target is not None:
+            target.deleteLater()
+        if target is self._worker:
             self._worker = None
-        if self._pending_refresh and self.isVisible():
+        if self._pending_refresh and self._worker is None and self.isVisible():
             pending_full = self._pending_force_full
             self._pending_refresh = False
             self._pending_force_full = False
@@ -4353,7 +4366,9 @@ class FloatingTickerWindow(QWidget):
         if hasattr(self, "_hotkey_filter"):
             self._hotkey_filter.unregister_all()
         if self._worker is not None and self._worker.isRunning():
-            self._worker.wait(1500)
+            if not self._worker.wait(1500):
+                # 防止慢网络请求尚未结束时 Qt 随父对象析构强杀运行中的 QThread
+                self._worker.setParent(None)
         self._save_window_geom_to_cfg()
         save_config(self.cfg)
         if hasattr(self, "tray_icon"):
