@@ -1016,6 +1016,8 @@ class FloatingTickerWindow(QWidget):
         self._expand_grace_until: float = 0.0
         self._last_tray_action_ts: float = 0.0
         self._expanded_geom: QRect = QRect()
+        # 只在用户选定位置时更新。唤醒期间系统搬动窗口、临时降分辨率都不改变它。
+        self._dock_anchor: tuple[str, QPoint] | None = None
 
         # 启动前先按交易时段自动匹配分组（仅当目标分组非空时切换）
         self._check_auto_group_switch(is_startup=True)
@@ -1026,6 +1028,9 @@ class FloatingTickerWindow(QWidget):
         self._rebuild_rows(preserve_height=self._manual_height)
         self._apply_window_geometry()
         self._expanded_geom = QRect(self.geometry())
+        if self._docked_edge and self._detect_dockable_edge(self.frameGeometry()) != self._docked_edge:
+            self._docked_edge = None
+        self._remember_dock_position()
         self._initializing = False
         self._apply_responsive_layout()
         self._apply_opacity()
@@ -1062,6 +1067,16 @@ class FloatingTickerWindow(QWidget):
         self._edge_cursor_poll = QTimer(self)
         self._edge_cursor_poll.setInterval(50)
         self._edge_cursor_poll.timeout.connect(self._poll_cursor_for_edge_expand)
+
+        self._screen_settle_timer = QTimer(self)
+        self._screen_settle_timer.setSingleShot(True)
+        self._screen_settle_timer.setInterval(800)
+        self._screen_settle_timer.timeout.connect(self._restore_after_screen_change)
+        for screen in QApplication.screens():
+            self._watch_screen(screen)
+        app.screenAdded.connect(self._watch_screen)
+        app.screenAdded.connect(self._schedule_screen_restore)
+        app.screenRemoved.connect(self._schedule_screen_restore)
 
         self._edge_anim = QVariantAnimation(self)
         self._edge_anim.setDuration(85)
@@ -2026,6 +2041,7 @@ class FloatingTickerWindow(QWidget):
                 self.move(x, y)
                 return
         avail = primary.availableGeometry()
+        self._docked_edge = None
         self.move(avail.right() - self.width() - 16, avail.bottom() - self.height() - 16)
 
     def _apply_opacity(self) -> None:
@@ -2139,6 +2155,29 @@ class FloatingTickerWindow(QWidget):
         if not self._should_stay_topmost():
             set_win32_topmost(int(self.winId()), False)
 
+    def _watch_screen(self, screen) -> None:
+        screen.geometryChanged.connect(self._schedule_screen_restore)
+        screen.availableGeometryChanged.connect(self._schedule_screen_restore)
+
+    def _schedule_screen_restore(self) -> None:
+        self._screen_settle_timer.start()
+
+    def _restore_after_screen_change(self) -> None:
+        if not self.isVisible() or self.isMinimized():
+            return
+        if self._drag_pos is not None or self._resizing_edges or self._edge_animating:
+            self._schedule_screen_restore()
+            return
+        if self._docked_edge and self._dock_anchor:
+            target = self._dock_target(self._expanded_geom)
+            self._expanded_geom = target
+            if self._edge_collapsed:
+                target = self._collapsed_rect_for(self._docked_edge, target)
+            if self.geometry() != target:
+                self.setGeometry(target)
+        elif not self._edge_collapsed:
+            self._ensure_expanded_on_screen()
+
     def _ensure_expanded_on_screen(self) -> None:
         """确保展开态窗口严格落在某块当前连接的屏幕可用区域内，防止副屏断开或缩放变化后跑出屏幕打不开。"""
         fg = self.frameGeometry()
@@ -2161,12 +2200,13 @@ class FloatingTickerWindow(QWidget):
             self._edge_hide_timer.stop()
         if hasattr(self, "_restore_topmost_release_timer"):
             self._restore_topmost_release_timer.stop()
-        if hasattr(self, "_edge_anim") and self._edge_anim.state() == QVariantAnimation.Running:
-            self._edge_anim.stop()
-            self._edge_animating = False
-
         hwnd = int(self.winId())
         was_hidden = (not self.isVisible()) or (not is_win32_window_actually_visible(hwnd))
+        if self._edge_animating:
+            self._edge_anim.stop()
+        # 在 show 前还原贴边坐标，避免先显示 Windows 临时分配的位置再跳回去。
+        if was_hidden and not self._edge_collapsed and not self._edge_animating and self._dock_anchor:
+            self.setGeometry(self._dock_target(self._expanded_geom))
         if self.isMinimized() or (self.windowState() & Qt.WindowMinimized):
             self.setWindowState(self.windowState() & ~Qt.WindowMinimized)
             self.showNormal()
@@ -2212,13 +2252,14 @@ class FloatingTickerWindow(QWidget):
                     )
                 self._finish_expand_show_card(target)
 
-        self._ensure_expanded_on_screen()
-
-        # 实时重新检测是否贴靠屏幕外边缘
-        if bool(self.cfg.get("edge_auto_hide", True)):
-            detected = self._detect_dockable_edge(self.frameGeometry())
-            if detected:
-                self._docked_edge = detected
+        if not self._edge_animating:
+            self._ensure_expanded_on_screen()
+            # 也要清掉已失效的贴边标记，否则一秒后会从屏幕中间跳到旧边缘。
+            if bool(self.cfg.get("edge_auto_hide", True)):
+                detected = self._detect_dockable_edge(self.frameGeometry())
+                if detected != self._docked_edge:
+                    self._docked_edge = detected
+                    self._remember_dock_position()
 
         if self._uses_dwm:
             prepare_backdrop_widget(self)
@@ -2837,6 +2878,7 @@ class FloatingTickerWindow(QWidget):
             self.cfg["docked_edge"] = edge
             if edge:
                 self._snap_to_edge(edge)
+        self._remember_dock_position()
         self._sync_window_topmost()
         save_config(self.cfg)
         self._sync_tray_menu()
@@ -3109,25 +3151,43 @@ class FloatingTickerWindow(QWidget):
                 return "top"
         return None
 
+    def _remember_dock_position(self) -> None:
+        self._dock_anchor = None
+        if self._docked_edge:
+            screen = QApplication.screenAt(self.frameGeometry().center())
+            if screen is not None:
+                self._dock_anchor = (screen.name(), self.pos() - screen.geometry().topLeft())
+
+    def _dock_target(self, expanded: QRect) -> QRect:
+        if not self._docked_edge or not self._dock_anchor:
+            return QRect(expanded)
+        name, offset = self._dock_anchor
+        screen = next((s for s in QApplication.screens() if s.name() == name), None)
+        screen = screen or QApplication.primaryScreen()
+        if screen is None:
+            return QRect(expanded)
+        target = QRect(screen.geometry().topLeft() + offset, expanded.size())
+        return self._aligned_to_edge(self._docked_edge, target, screen)
+
+    @staticmethod
+    def _aligned_to_edge(edge: str, rect: QRect, screen) -> QRect:
+        geo = screen.geometry()
+        avail = screen.availableGeometry()
+        x, y, w, h = rect.getRect()
+        if edge == "top":
+            y = geo.top()
+            x = max(avail.left(), min(x, avail.right() - w))
+        else:
+            x = geo.left() if edge == "left" else geo.right() - w + 1
+            y = max(avail.top(), min(y, avail.bottom() - h))
+        return QRect(x, y, w, h)
+
     def _snap_to_edge(self, edge: str) -> None:
         screen = QApplication.screenAt(self.frameGeometry().center()) or QApplication.primaryScreen()
         if screen is None:
             return
-        geo = screen.geometry()
-        avail = screen.availableGeometry()
-        w, h = self.width(), self.height()
-        x, y = self.x(), self.y()
-        if edge == "left":
-            x = geo.left()
-            y = max(avail.top(), min(y, avail.bottom() - h))
-        elif edge == "right":
-            x = geo.right() - w + 1
-            y = max(avail.top(), min(y, avail.bottom() - h))
-        elif edge == "top":
-            y = geo.top()
-            x = max(avail.left(), min(x, avail.right() - w))
-        self.move(x, y)
-        self._expanded_geom = QRect(x, y, w, h)
+        self._expanded_geom = self._aligned_to_edge(edge, self.geometry(), screen)
+        self.move(self._expanded_geom.topLeft())
 
     def _collapsed_rect_for(self, edge: str, expanded: QRect) -> QRect:
         t = self.EDGE_STRIP_THICKNESS
@@ -3172,6 +3232,14 @@ class FloatingTickerWindow(QWidget):
             return
         if self._docked_edge is None:
             return
+        if self._screen_settle_timer.isActive():
+            self._edge_hide_timer.start(self._screen_settle_timer.remainingTime() + 50)
+            return
+        if self._detect_dockable_edge(self.frameGeometry()) != self._docked_edge:
+            self._docked_edge = None
+            self._dock_anchor = None
+            self._sync_window_topmost()
+            return
         self._edge_anim.stop()
         self._snap_to_edge(self._docked_edge)
         start_rect = QRect(self.geometry())
@@ -3200,7 +3268,7 @@ class FloatingTickerWindow(QWidget):
         self._edge_anim.stop()
         if not self._edge_collapsed and not self._edge_animating:
             return
-        target = QRect(self._expanded_geom)
+        target = self._dock_target(self._expanded_geom)
         if target.width() < self.MIN_WIDTH or target.height() < self.MIN_HEIGHT:
             target = QRect(
                 self.x(),
@@ -3220,11 +3288,13 @@ class FloatingTickerWindow(QWidget):
                     target.moveTop(screen.geometry().top())
                 target.moveTop(max(avail.top(), min(target.top(), avail.bottom() - target.height())))
 
+        self._expanded_geom = QRect(target)
         self._edge_collapsed = False
         self._expand_grace_until = time.monotonic() + 0.25
 
         # 动画期间保持 card 隐藏、edge_strip 过渡伸展，彻底避免 Qt 子布局最小宽度把窗口挤出屏幕
-        if animate:
+        # 暗条被系统挪走时直接恢复，不能从旧屏幕横跨桌面播放展开动画。
+        if animate and target.adjusted(-1, -1, 1, 1).contains(self.geometry()):
             self._edge_animating = True
             self.card.hide()
             self.edge_strip.show()
@@ -3298,8 +3368,8 @@ class FloatingTickerWindow(QWidget):
             self._outer_layout.setContentsMargins(0, 0, 0, 0)
         else:
             self._outer_layout.setContentsMargins(2, 2, 2, 2)
-        self.setMinimumSize(self.MIN_WIDTH, self.MIN_HEIGHT)
         self.setGeometry(target)
+        self.setMinimumSize(self.MIN_WIDTH, self.MIN_HEIGHT)
         self.card.show()
         self._apply_backdrop()
         self._expanded_geom = QRect(self.geometry())
@@ -3315,7 +3385,8 @@ class FloatingTickerWindow(QWidget):
             self._anomaly_retract_timer.start(self.ANOMALY_RETRACT_DELAY_MS)
 
     def _on_edge_anim_value(self, value) -> None:
-        if isinstance(value, QRect):
+        # 设置起止值也会同步触发 valueChanged，此时可能仍处于上一段动画的末帧。
+        if self._edge_anim.state() == QVariantAnimation.Running and isinstance(value, QRect):
             self.setGeometry(value)
 
     def _on_edge_anim_finished(self) -> None:
@@ -3333,34 +3404,12 @@ class FloatingTickerWindow(QWidget):
             self._finish_expand_show_card(target)
 
     def _ensure_collapsed_on_screen(self) -> None:
-        """屏幕分辨率变化/拔掉副屏/休眠唤醒后，若收起的 5px 暗条掉出所有屏幕范围，自动拉回主屏边缘。"""
-        fg = self.frameGeometry()
-        probe = fg.adjusted(-10, -10, 10, 10)
-        if any(s.geometry().intersects(probe) for s in QApplication.screens()):
+        # 解锁时系统可能仅搬动了暗条，没有发出屏幕变化信号。等待布局稳定后再校正。
+        if self._edge_animating or self._screen_settle_timer.isActive() or not self._docked_edge:
             return
-        primary = QApplication.primaryScreen()
-        if primary is None:
-            return
-        geo = primary.geometry()
-        avail = primary.availableGeometry()
-        edge = self._docked_edge if self._docked_edge in ("left", "right", "top") else "right"
-        self._docked_edge = edge
-        w = max(
-            self.MIN_WIDTH,
-            min(self.MAX_WIDTH, self._expanded_geom.width() or int(self.cfg.get("window_width", 200))),
-        )
-        h = max(
-            self.MIN_HEIGHT,
-            min(self.MAX_HEIGHT, self._expanded_geom.height() or int(self.cfg.get("window_height") or 220)),
-        )
-        if edge == "left":
-            exp = QRect(geo.left(), max(avail.top(), min(avail.center().y() - h // 2, avail.bottom() - h)), w, h)
-        elif edge == "right":
-            exp = QRect(geo.right() - w + 1, max(avail.top(), min(avail.center().y() - h // 2, avail.bottom() - h)), w, h)
-        else:
-            exp = QRect(max(avail.left(), min(avail.center().x() - w // 2, avail.right() - w)), geo.top(), w, h)
-        self._expanded_geom = exp
-        self.setGeometry(self._collapsed_rect_for(edge, exp))
+        strip = self._collapsed_rect_for(self._docked_edge, self._expanded_geom)
+        if self.geometry() != strip:
+            self._schedule_screen_restore()
 
     def _is_cursor_in_edge_hotzone(self) -> bool:
         """判断鼠标是否触及侧边暗条热区（10px 宽容度，兼容 125%/150% HiDPI 与快速滑边）。"""
@@ -3385,7 +3434,7 @@ class FloatingTickerWindow(QWidget):
             set_win32_topmost(int(self.winId()), True)
 
     def _save_window_geom_to_cfg(self) -> None:
-        g = self._expanded_geom if (self._edge_collapsed and self._expanded_geom.width() >= self.MIN_WIDTH) else self.geometry()
+        g = self._expanded_geom if self._edge_collapsed or self._edge_animating else self.geometry()
         self.cfg["window_x"] = g.x()
         self.cfg["window_y"] = g.y()
         self.cfg["window_width"] = max(self.MIN_WIDTH, min(self.MAX_WIDTH, g.width()))
@@ -4161,6 +4210,7 @@ class FloatingTickerWindow(QWidget):
                 self._expanded_geom = QRect(self.geometry())
                 if bool(self.cfg.get("edge_auto_hide", True)):
                     self._docked_edge = self._detect_dockable_edge(self.frameGeometry())
+                self._remember_dock_position()
                 self._sync_window_topmost()
                 self._save_window_geom_to_cfg()
                 save_config(self.cfg)
@@ -4343,6 +4393,7 @@ class FloatingTickerWindow(QWidget):
                     self._expanded_geom = QRect(self.geometry())
             else:
                 self._expanded_geom = QRect(self.geometry())
+            self._remember_dock_position()
             self._sync_window_topmost()
             self._save_window_geom_to_cfg()
             save_config(self.cfg)

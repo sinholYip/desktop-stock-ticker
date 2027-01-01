@@ -3,7 +3,7 @@
 ; 产出单个安装包至项目最顶层：看盘小助手_Setup.exe（免管理员权限安装，装完零解压秒开，卸载零残留）
 
 #define MyAppName "看盘小助手"
-#define MyAppVersion "1.2.0"
+#define MyAppVersion "1.3.1"
 #define MyAppPublisher "KanpanHelper"
 #define MyAppExeName "看盘小助手.exe"
 
@@ -11,6 +11,7 @@
 AppId={{8E2C4F6B-7C1D-4B8F-9A45-61E93A7D2026}
 AppName={#MyAppName}
 AppVersion={#MyAppVersion}
+VersionInfoVersion={#MyAppVersion}.0
 AppPublisher={#MyAppPublisher}
 ; 免管理员权限，默认安装到 %LocalAppData%\Programs\看盘小助手（同目录可直接写 config.json）
 PrivilegesRequired=lowest
