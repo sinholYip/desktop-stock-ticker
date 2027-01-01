@@ -1113,7 +1113,6 @@ class FloatingTickerWindow(QWidget):
         self._timer = QTimer(self)
         self._timer.setTimerType(Qt.PreciseTimer)
         self._timer.timeout.connect(self._on_refresh_timer)
-        self._restart_timer()
 
         # Pin 置顶巩固定时器
         self._pin_timer = QTimer(self)
@@ -1133,7 +1132,6 @@ class FloatingTickerWindow(QWidget):
         self._theme_poll_timer.timeout.connect(self._poll_system_theme)
         self._theme_poll_timer.start()
 
-        QTimer.singleShot(20, lambda: self.refresh_quotes(force_full=True))
         QTimer.singleShot(180, self._enforce_topmost)
         if bool(self.cfg.get("click_through", False)):
             QTimer.singleShot(90, lambda: self._apply_click_through(True, notify=False))
@@ -2227,7 +2225,8 @@ class FloatingTickerWindow(QWidget):
         if hasattr(self, "_restore_topmost_release_timer"):
             self._restore_topmost_release_timer.stop()
         hwnd = int(self.winId())
-        was_hidden = (not self.isVisible()) or (not is_win32_window_actually_visible(hwnd))
+        was_qt_visible = self.isVisible()
+        was_hidden = not was_qt_visible or not is_win32_window_actually_visible(hwnd)
         if self._edge_animating:
             self._edge_anim.stop()
         # 在 show 前还原贴边坐标，避免先显示 Windows 临时分配的位置再跳回去。
@@ -2320,8 +2319,9 @@ class FloatingTickerWindow(QWidget):
         ):
             self._edge_hide_timer.start(1000)
 
-        if time.monotonic() - self._last_refresh_ts >= 3.0:
-            self.refresh_quotes(force_full=False)
+        # Qt 仍标为可见时，贴边展开或 Windows 恢复隐藏窗口不一定触发 showEvent。
+        if was_qt_visible:
+            self._resume_market_refresh()
 
     def _register_hotkeys(self, hotkey_map: dict[str, str]) -> list[str]:
         """重新注册所有全局快捷键，返回注册失败（被系统占用）的 key_id 列表"""
@@ -2950,7 +2950,7 @@ class FloatingTickerWindow(QWidget):
 
     def _check_auto_group_switch(self, is_startup: bool = False) -> bool:
         """若开启时段自动切换且目标分组非空，则在白天自动切 A股组、夜间自动切美股组（尊重手动临时覆盖）。"""
-        if not bool(self.cfg.get("auto_switch_group", True)):
+        if self._modal_open or not bool(self.cfg.get("auto_switch_group", True)):
             return False
         slot = self._current_schedule_slot()
         if slot is None:
@@ -3616,21 +3616,16 @@ class FloatingTickerWindow(QWidget):
             return
         self._timer.start(self._effective_refresh_ms())
 
-    def _on_refresh_timer(self) -> None:
-        if not self.isVisible():
-            self._timer.stop()
-            return
-
-        # 跨自然日检测：隔夜不关软件时自动清零旧缓存并强制全量拉取，杜绝昨日数据残留
+    def _sync_market_context(self) -> bool:
+        """先对齐日期和分组，再决定刷新哪些市场。返回是否需要全量刷新。"""
         today_ymd = datetime.now().strftime("%Y%m%d")
         force_rollover = False
         if today_ymd != self._last_calendar_date:
             self._last_calendar_date = today_ymd
             self._manual_group_override_key = None
             self._last_full_refresh_ts = 0.0
-            self._quote_cache.clear()
+            # 休市时保留最后一次成功的行情用于重建列表，开盘后由全量数据替换。
             self._anomaly_state.clear()
-            self._turnover_cache = None
             force_rollover = True
 
         # 按交易时段自动切换分组（白天 A股 / 夜间 美股）
@@ -3639,7 +3634,21 @@ class FloatingTickerWindow(QWidget):
             self._rebuild_rows(preserve_height=self._manual_height)
             self._sync_tray_menu()
             force_rollover = True
+        return force_rollover
 
+    def _resume_market_refresh(self) -> None:
+        force_full = self._sync_market_context()
+        self._restart_timer()
+        stale = not self._last_refresh_ts or time.monotonic() - self._last_refresh_ts >= 3.0
+        if force_full or (self._worker is None and stale):
+            self.refresh_quotes(force_full=force_full)
+
+    def _on_refresh_timer(self) -> None:
+        if not self.isVisible():
+            self._timer.stop()
+            return
+
+        force_rollover = self._sync_market_context()
         # 若交易状态切换（开盘/午休/休市），动态同步轮询周期
         desired_ms = self._effective_refresh_ms()
         if self._timer.interval() != desired_ms:
@@ -3689,8 +3698,12 @@ class FloatingTickerWindow(QWidget):
             if dlg is not None:
                 dlg.deleteLater()
             self._modal_open = False
-            self._rebuild_group_tabs()
-            self._sync_tray_menu()
+            if self._sync_market_context():
+                self._restart_timer()
+                self.refresh_quotes(force_full=True)
+            else:
+                self._rebuild_group_tabs()
+                self._sync_tray_menu()
             self._sync_hover_and_edge_after_popup()
 
     def _on_stock_added(self, stock_info: dict) -> None:
@@ -4251,13 +4264,11 @@ class FloatingTickerWindow(QWidget):
             if hasattr(self, "_theme_poll_timer") and not self._theme_poll_timer.isActive():
                 self._poll_system_theme()
                 self._theme_poll_timer.start()
-            self._restart_timer()
+            self._resume_market_refresh()
             if bool(self.cfg.get("always_on_top", False)) and hasattr(self, "_pin_timer"):
                 self._pin_timer.start()
             if self._edge_collapsed and hasattr(self, "_edge_cursor_poll"):
                 self._edge_cursor_poll.start()
-            if time.monotonic() - self._last_refresh_ts >= 5.0:
-                self.refresh_quotes(force_full=False)
 
     def hideEvent(self, event) -> None:  # noqa: N802
         if hasattr(self, "_timer"):

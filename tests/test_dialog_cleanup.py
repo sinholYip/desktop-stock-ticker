@@ -1,4 +1,4 @@
-"""验证搜索、快捷键和分组弹窗关闭后会被销毁，且后台搜索线程不会拖住已关闭弹窗。"""
+"""验证弹窗清理，以及主窗口在搜索、切组、托盘恢复和跨日时的行情刷新。"""
 
 import gc
 import os
@@ -31,7 +31,7 @@ class SlowSearchWorker(QThread):
         time.sleep(0.4)
 
 
-class DialogCleanupTests(unittest.TestCase):
+class OffscreenWindowTestCase(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
@@ -49,9 +49,10 @@ class DialogCleanupTests(unittest.TestCase):
         patches.enter_context(patch.multiple(
             QApplication, screens=lambda: [], primaryScreen=lambda: None, screenAt=lambda _pos: None,
         ))
+        self.worker = patches.enter_context(patch.object(ui, "QuoteFetchWorker"))
+        self.markets = patches.enter_context(patch.object(ui, "_open_markets", return_value=set()))
         patches.enter_context(patch.multiple(
             ui.FloatingTickerWindow, _setup_tray=lambda _: None, _setup_hotkey=lambda _: None,
-            refresh_quotes=lambda *args, **kwargs: None,
         ))
         patches.enter_context(patch.object(search_dialog, "is_win11_or_newer", lambda: False))
         patches.enter_context(patch.object(hotkey_dialog, "is_win11_or_newer", lambda: False))
@@ -78,6 +79,92 @@ class DialogCleanupTests(unittest.TestCase):
         self.app.processEvents()
         return predicate()
 
+
+class MarketLifecycleTests(OffscreenWindowTestCase):
+    def test_search_keeps_original_group_until_close(self):
+        w = self.window
+        w.cfg["auto_switch_group"] = True
+        cn, _, us = w.cfg["groups"]
+        original = cn["stocks"][0]
+        us["stocks"].append(deepcopy(original))
+        before = deepcopy(us["stocks"])
+        added = {"secid": "1.600000", "code": "600000", "name": "浦发银行", "market": "A"}
+
+        def interact(dialog):
+            w._on_refresh_timer()
+            dialog.stock_removed.emit(original["secid"])
+            dialog.stock_added.emit(added)
+            return 0
+
+        with patch.object(w, "_current_schedule_slot", return_value="us"), patch.object(
+            search_dialog.SearchStockDialog, "exec", interact
+        ):
+            w.open_search_dialog()
+        self.assertEqual(us["stocks"], before)
+        self.assertNotIn(original, cn["stocks"])
+        self.assertIn(added, cn["stocks"])
+        self.assertEqual(w.cfg["active_group_id"], "us")
+
+    def test_midnight_preserves_last_price_across_group_changes(self):
+        w = self.window
+        item = w.cfg["stocks"][0]
+        sid = item["secid"]
+        quote = ui.StockQuote(**item, price=123.45, pre_close=120)
+        w._on_quotes_ready({sid: quote}, None)
+        price = w._rows[sid].price_label.text()
+        self.assertNotEqual(price, "--")
+        w._last_calendar_date = "20000101"
+        w._on_refresh_timer()
+        w._switch_group("board")
+        w._switch_group("cn")
+        self.assertEqual(w._rows[sid].price_label.text(), price)
+        self.worker.assert_not_called()
+        self.markets.return_value = {"A"}
+        w._on_refresh_timer()
+        self.assertTrue(self.worker.call_args.kwargs["full_trend_refresh"])
+
+    def test_tray_restore_switches_before_requesting_quotes(self):
+        w = self.window
+        w._hide_to_tray()
+        w.cfg["auto_switch_group"] = True
+        self.markets.return_value = {"美"}
+        with patch.object(w, "_current_schedule_slot", return_value="us"):
+            w._activate_from_external()
+        self.assertEqual(w.cfg["active_group_id"], "us")
+        self.assertEqual(w._timer.interval(), 5000)
+        self.worker.assert_called_once()
+        self.assertEqual(self.worker.call_args.args[0], w.cfg["stocks"])
+        self.assertFalse(w._pending_refresh)
+
+    def test_first_show_requests_quotes_once(self):
+        self.window.hide()
+        self.markets.return_value = {"A"}
+        with patch.object(ui, "load_config", return_value=deepcopy(self.window.cfg)):
+            w = ui.FloatingTickerWindow()
+        self.addCleanup(w.deleteLater)
+        self.addCleanup(w.hide)
+        w.show()
+        self.wait_until(lambda: w._pending_refresh, timeout=0.08)
+        self.assertTrue(self.worker.call_args.kwargs["full_trend_refresh"])
+        w._on_worker_finished()
+        self.worker.assert_called_once()
+
+    def test_native_restore_while_qt_still_visible_honors_manual_override(self):
+        w = self.window
+        w.cfg["auto_switch_group"] = True
+        with patch.object(w, "_current_schedule_slot", return_value="us"), patch.object(
+            ui, "is_win32_window_actually_visible", return_value=False
+        ):
+            w._switch_group("board", manual=True)
+            w._activate_from_external()
+            self.assertEqual(w.cfg["active_group_id"], "board")
+            w._last_calendar_date = "20000101"
+            w._activate_from_external()
+            self.assertEqual(w.cfg["active_group_id"], "us")
+        self.worker.assert_not_called()
+
+
+class DialogCleanupTests(OffscreenWindowTestCase):
     def test_search_dialog_is_released_after_each_open(self):
         dialog_cls = search_dialog.SearchStockDialog
         with patch.object(dialog_cls, "exec", return_value=0):
