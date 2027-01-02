@@ -18,6 +18,8 @@ from widgets.hotkey import format_qt_key_event
 from win11_theme import (
     FONT_UI_FAMILY,
     FONT_UI_PRIMARY,
+    FONT_UI_SEMIBOLD_FAMILY,
+    FONT_UI_SMALL_FAMILY,
     FluentTheme,
     apply_win11_backdrop,
     build_fluent_theme,
@@ -25,6 +27,7 @@ from win11_theme import (
     fluent_primary_btn_qss,
     fluent_secondary_btn_qss,
     is_win11_or_newer,
+    make_ui_font,
     prepare_backdrop_widget,
 )
 
@@ -53,8 +56,8 @@ class HotkeyCaptureEdit(QLineEdit):
         self._recording = False
         self.setReadOnly(True)
         self.setAlignment(Qt.AlignCenter)
-        self.setFixedHeight(30)
-        self.setFixedWidth(134)
+        self.setFixedHeight(32)
+        self.setFixedWidth(140)
         self.setCursor(Qt.PointingHandCursor)
         self.setFocusPolicy(Qt.StrongFocus)
         self._refresh_display()
@@ -83,8 +86,8 @@ class HotkeyCaptureEdit(QLineEdit):
                     border-bottom: 2px solid {t.accent_indicator_hex};
                     border-radius: 4px;
                     color: {t.text_primary};
-                    font-family: {FONT_UI_FAMILY};
-                    font-size: 11px;
+                    font-family: {FONT_UI_SEMIBOLD_FAMILY};
+                    font-size: 13px;
                     font-weight: 600;
                 }}
                 """
@@ -99,8 +102,8 @@ class HotkeyCaptureEdit(QLineEdit):
                     border-bottom: 1px solid {t.input_bottom_border};
                     border-radius: 4px;
                     color: {t.text_primary};
-                    font-family: {FONT_UI_FAMILY};
-                    font-size: 11px;
+                    font-family: {FONT_UI_SEMIBOLD_FAMILY};
+                    font-size: 13px;
                     font-weight: 600;
                 }}
                 QLineEdit:hover {{
@@ -115,10 +118,11 @@ class HotkeyCaptureEdit(QLineEdit):
                 QLineEdit {{
                     background-color: {t.input_bg};
                     border: 1px solid {t.input_border};
+                    border-bottom: 1px solid {t.input_bottom_border};
                     border-radius: 4px;
                     color: {t.text_tertiary};
                     font-family: {FONT_UI_FAMILY};
-                    font-size: 11px;
+                    font-size: 13px;
                 }}
                 QLineEdit:hover {{
                     background-color: {t.control_hover};
@@ -189,7 +193,7 @@ class HotkeySettingsDialog(QDialog):
             prepare_backdrop_widget(self)
         else:
             self.setAttribute(Qt.WA_TranslucentBackground)
-        self.setFixedWidth(388)
+        self.setFixedWidth(420)
 
         self._build_ui(current_hotkeys)
 
@@ -234,15 +238,18 @@ class HotkeySettingsDialog(QDialog):
             f"""
             QPushButton {{
                 color: {t.text_secondary}; background: transparent; border: none;
-                font-family: {FONT_UI_FAMILY}; font-size: 12px; border-radius: 4px;
+                font-family: {FONT_UI_SMALL_FAMILY}; font-size: 12px; border-radius: 4px;
             }}
             QPushButton:hover {{
                 color: #FFFFFF; background: {t.danger_hover_bg};
             }}
+            QPushButton:pressed {{
+                color: #FFFFFF; background: #B3261E;
+            }}
             """
         )
         self._hint_label.setStyleSheet(
-            f"color: {t.text_secondary}; font-size: 11px; font-family: {FONT_UI_FAMILY}; background: transparent;"
+            f"color: {t.text_secondary}; font-size: 12px; font-family: {FONT_UI_SMALL_FAMILY}; background: transparent;"
         )
         self._rows_frame.setObjectName("HotkeyRowsFrame")
         self._rows_frame.setStyleSheet(
@@ -260,18 +267,19 @@ class HotkeySettingsDialog(QDialog):
             ed.apply_theme(t)
         clear_qss = (
             f"QPushButton {{ color: {t.text_tertiary}; background: transparent; border: none; "
-            f"font-family: {FONT_UI_FAMILY}; font-size: 11px; border-radius: 4px; }}"
+            f"font-family: {FONT_UI_SMALL_FAMILY}; font-size: 12px; border-radius: 4px; }}"
             f"QPushButton:hover {{ color: {t.text_primary}; background: {t.tile_hover_bg}; }}"
+            f"QPushButton:pressed {{ color: {t.text_primary}; background: {t.tile_pressed_bg}; }}"
         )
         for cb in self._clear_buttons:
             cb.setStyleSheet(clear_qss)
         self.status_label.setStyleSheet(
-            f"color: {t.error_text_hex}; font-size: 11px; font-family: {FONT_UI_FAMILY}; background: transparent;"
+            f"color: {t.error_text_hex}; font-size: 12px; font-family: {FONT_UI_SMALL_FAMILY}; background: transparent;"
         )
-        sec_qss = fluent_secondary_btn_qss(t, height_px=28, font_px=11)
+        sec_qss = fluent_secondary_btn_qss(t, height_px=32, font_px=14)
         self._btn_reset.setStyleSheet(sec_qss)
         self._btn_cancel.setStyleSheet(sec_qss)
-        self._btn_save.setStyleSheet(fluent_primary_btn_qss(t, height_px=28, font_px=11))
+        self._btn_save.setStyleSheet(fluent_primary_btn_qss(t, height_px=32, font_px=14))
         self.repaint()
 
     def _build_ui(self, current_hotkeys: dict[str, str]) -> None:
@@ -285,18 +293,19 @@ class HotkeySettingsDialog(QDialog):
         outer.addWidget(card)
 
         layout = QVBoxLayout(card)
-        layout.setContentsMargins(16, 14, 16, 14)
-        layout.setSpacing(10)
+        layout.setContentsMargins(16, 16, 16, 16)
+        layout.setSpacing(12)
 
         # 顶栏
         header = QHBoxLayout()
         header.setContentsMargins(0, 0, 0, 0)
+        header.setSpacing(8)
         title = QLabel("全局快捷键设置", card)
-        title.setFont(QFont(FONT_UI_PRIMARY, 10, QFont.DemiBold))
+        title.setFont(make_ui_font(18, QFont.DemiBold))
         self._title_label = title
 
         close_btn = QPushButton("✕", card)
-        close_btn.setFixedSize(26, 24)
+        close_btn.setFixedSize(32, 28)
         close_btn.setCursor(Qt.PointingHandCursor)
         close_btn.clicked.connect(self.reject)
         self._close_btn = close_btn
@@ -306,7 +315,8 @@ class HotkeySettingsDialog(QDialog):
         header.addWidget(close_btn)
         layout.addLayout(header)
 
-        hint = QLabel("点击输入框后直接按下组合键（需含 Ctrl / Alt / Shift，或单按 F1–F12）", card)
+        hint = QLabel("点击输入框后直接按下组合键（含 Ctrl/Alt/Shift 或单按 F1–F12）", card)
+        hint.setMinimumHeight(18)
         hint.setWordWrap(True)
         self._hint_label = hint
         layout.addWidget(hint)
@@ -315,7 +325,7 @@ class HotkeySettingsDialog(QDialog):
         rows_frame = QFrame(card)
         self._rows_frame = rows_frame
         rows_layout = QVBoxLayout(rows_frame)
-        rows_layout.setContentsMargins(10, 9, 10, 9)
+        rows_layout.setContentsMargins(12, 8, 8, 8)
         rows_layout.setSpacing(8)
 
         for key_id, label_text in HOTKEY_ITEMS:
@@ -324,7 +334,7 @@ class HotkeySettingsDialog(QDialog):
             row.setSpacing(6)
 
             lbl = QLabel(label_text, rows_frame)
-            lbl.setFont(QFont(FONT_UI_PRIMARY, 9))
+            lbl.setFont(make_ui_font(14))
             self._row_labels.append(lbl)
 
             editor = HotkeyCaptureEdit(current_hotkeys.get(key_id, ""), theme=t, parent=rows_frame)
@@ -332,7 +342,7 @@ class HotkeySettingsDialog(QDialog):
             self._editors[key_id] = editor
 
             clear_btn = QPushButton("✕", rows_frame)
-            clear_btn.setFixedSize(24, 24)
+            clear_btn.setFixedSize(28, 28)
             clear_btn.setToolTip("清空此快捷键")
             clear_btn.setCursor(Qt.PointingHandCursor)
             clear_btn.clicked.connect(lambda checked=False, ed=editor: self._clear_editor(ed))
@@ -357,19 +367,19 @@ class HotkeySettingsDialog(QDialog):
         footer.setSpacing(8)
 
         btn_reset = QPushButton("恢复默认", card)
-        btn_reset.setFixedHeight(28)
+        btn_reset.setFixedHeight(32)
         btn_reset.setCursor(Qt.PointingHandCursor)
         btn_reset.clicked.connect(self._reset_defaults)
         self._btn_reset = btn_reset
 
         btn_cancel = QPushButton("取消", card)
-        btn_cancel.setFixedHeight(28)
+        btn_cancel.setFixedHeight(32)
         btn_cancel.setCursor(Qt.PointingHandCursor)
         btn_cancel.clicked.connect(self.reject)
         self._btn_cancel = btn_cancel
 
         btn_save = QPushButton("保存生效", card)
-        btn_save.setFixedHeight(28)
+        btn_save.setFixedHeight(32)
         btn_save.setCursor(Qt.PointingHandCursor)
         btn_save.clicked.connect(self._on_save)
         self._btn_save = btn_save

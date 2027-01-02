@@ -34,8 +34,10 @@ from win11_theme import (
     FONT_MONO_FAMILY,
     FONT_UI_FAMILY,
     FONT_UI_PRIMARY,
+    FONT_UI_SMALL_SEMIBOLD_FAMILY,
     FluentTheme,
     build_fluent_theme,
+    make_metric_font,
     make_ui_font,
     style_win11_menu,
 )
@@ -245,7 +247,7 @@ class StockRowWidget(QWidget):
         self.left_box.installEventFilter(self)
         left_layout = QHBoxLayout(self.left_box)
         left_layout.setContentsMargins(0, 0, 0, 0)
-        left_layout.setSpacing(3)
+        left_layout.setSpacing(4)
 
         self.badge_label = QLabel(self._market, self.left_box)
         self.badge_label.setObjectName("MarketBadge")
@@ -274,13 +276,13 @@ class StockRowWidget(QWidget):
         self.pct_label = QLabel("--", self.quote_box)
         self.pct_label.setObjectName("StockPct")
         self.pct_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        self.pct_label.setFont(make_ui_font(11, QFont.Bold))
+        self.pct_label.setFont(make_metric_font(12, QFont.DemiBold))
         self.pct_label.setStyleSheet(f"QLabel#StockPct {{ color: {self._theme.market_flat}; background: transparent; }}")
 
         self.price_label = QLabel("--", self.quote_box)
         self.price_label.setObjectName("StockPrice")
         self.price_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        self.price_label.setFont(make_ui_font(10))
+        self.price_label.setFont(make_metric_font(11))
         self.price_label.setStyleSheet(f"QLabel#StockPrice {{ color: {self._theme.text_secondary}; background: transparent; }}")
 
         quote_layout.addWidget(self.pct_label)
@@ -324,7 +326,7 @@ class StockRowWidget(QWidget):
                 background-color: {t.delete_bg};
                 border: 1px solid {t.delete_border};
                 border-radius: 4px;
-                font-family: {FONT_UI_FAMILY};
+                font-family: {FONT_UI_SMALL_SEMIBOLD_FAMILY};
                 font-size: {font_px}px;
                 font-weight: 600;
                 padding-bottom: 1px;
@@ -402,7 +404,7 @@ class StockRowWidget(QWidget):
         self.badge_label.setStyleSheet(
             f"QLabel#MarketBadge {{ color: {fg}; background-color: {t.badge_bg}; "
             f"border: 1px solid {border}; border-radius: 4px; padding: 0px; "
-            f"font-size: {px}px; font-weight: 600; font-family: {FONT_UI_FAMILY}; }}"
+            f"font-size: {px}px; font-weight: 600; font-family: {FONT_UI_SMALL_SEMIBOLD_FAMILY}; }}"
         )
         if hasattr(self, "name_label"):
             self.name_label.setStyleSheet(f"QLabel#StockName {{ color: {t.text_primary}; background: transparent; }}")
@@ -414,16 +416,21 @@ class StockRowWidget(QWidget):
         w_factor = window_width / (205.0 if self._minimal_mode else 252.0)
         scale = max(0.85, min(1.55, min(h_factor, max(0.85, w_factor))))
 
-        badge_sz = max(15, min(21, int(round(16.0 * scale))))
-        badge_font_px = max(9, min(12, int(round(10.0 * scale))))
-        delete_font_px = max(10, min(13, int(round(11.0 * scale))))
-        name_px = max(11, min(15, int(round(11.5 * scale))))
-        pct_px = max(11, min(15, int(round(11.5 * scale))))
-        price_px = max(10, min(13, int(round(10.5 * scale))))
-        pad_x = 3 if window_width < 185 else (4 if window_width < 195 else max(5, int(round(5.0 * scale))))
+        # WinUI 3 字体阶：Caption 12 / Body 14；行情数字不低于 11px，保证 1x DPI 下清晰可读
+        badge_sz = max(16, min(22, int(round(17.0 * scale))))
+        badge_font_px = max(10, min(12, int(round(10.5 * scale))))
+        delete_font_px = max(11, min(13, int(round(11.5 * scale))))
+        name_px = max(12, min(15, int(round(12.0 * scale))))
+        pct_px = max(12, min(15, int(round(12.2 * scale))))
+        price_px = max(11, min(13, int(round(11.0 * scale))))
+        pad_x = 4 if window_width < 195 else max(6, int(round(6.0 * scale)))
         pad_y = 1 if clamped_h <= 30 else max(2, int(round(2.0 * scale)))
-        spacing = 2 if window_width < 185 else (3 if window_width < 195 else 4)
-        max_cjk_chars = 7 if window_width >= 330 else (5 if window_width >= 260 else 4)
+        spacing = 3 if window_width < 195 else (4 if window_width < 260 else 5)
+        # 名称可容纳的全角字数：极简模式没有右侧报价列，应把更多宽度让给名称，避免「科创50ETF」被无故截断
+        if self._minimal_mode:
+            max_cjk_chars = 4 if window_width < 190 else (6 if window_width < 260 else 7)
+        else:
+            max_cjk_chars = 4 if window_width < 190 else (5 if window_width < 230 else (6 if window_width < 300 else 7))
 
         return {
             "clamped_h": clamped_h,
@@ -443,15 +450,15 @@ class StockRowWidget(QWidget):
     def measure_preferred_widths(self, row_height: int, window_width: int) -> tuple[int, int]:
         """按当前像素字体和真实文本宽度计算左区（徽标+名称）与右区（涨跌幅+现价）的紧凑所需宽度。"""
         m = self._compute_scale_metrics(row_height, window_width)
-        name_font = make_ui_font(m["name_px"], QFont.Medium if m["scale"] >= 1.15 else QFont.Normal)
+        name_font = make_ui_font(m["name_px"], QFont.Normal)
         fm_name = QFontMetrics(name_font)
         # 按全角汉字视觉宽度作为上限（避免把「科创50」这种含窄数字的名称误截断为「科创5…」）
         max_name_px = fm_name.horizontalAdvance("中" * m["max_cjk_chars"])
         raw_name_px = fm_name.horizontalAdvance(self._name)
-        left_w = m["badge_sz"] + 3 + min(raw_name_px, max_name_px) + 3
+        left_w = m["badge_sz"] + 4 + min(raw_name_px, max_name_px) + 4
 
-        pct_font = make_ui_font(m["pct_px"], QFont.Bold)
-        price_font = make_ui_font(m["price_px"], QFont.Normal)
+        pct_font = make_metric_font(m["pct_px"], QFont.DemiBold)
+        price_font = make_metric_font(m["price_px"], QFont.Normal)
         fm_pct = QFontMetrics(pct_font)
         fm_price = QFontMetrics(price_font)
         pct_txt = self.pct_label.text() if self.pct_label.text() != "--" else "+8.88%"
@@ -488,29 +495,48 @@ class StockRowWidget(QWidget):
         self._apply_badge_style(font_px=m["badge_font_px"])
         self._apply_delete_btn_style(font_px=m["delete_font_px"])
 
-        name_font = make_ui_font(m["name_px"], QFont.Medium if m["scale"] >= 1.15 else QFont.Normal)
+        name_font = make_ui_font(m["name_px"], QFont.Normal)
         self.name_label.setFont(name_font)
         self._max_name_chars = m["max_cjk_chars"]
 
-        pct_font = make_ui_font(m["pct_px"], QFont.Bold)
+        pct_font = make_metric_font(m["pct_px"], QFont.DemiBold)
         self.pct_label.setFont(pct_font)
 
-        price_font = make_ui_font(m["price_px"], QFont.Normal)
+        price_font = make_metric_font(m["price_px"], QFont.Normal)
         self.price_label.setFont(price_font)
         self.price_label.setVisible(self._row_height >= 26)
 
         pref_left, pref_quote = self.measure_preferred_widths(self._row_height, window_width)
-        max_quote = int(window_width * 0.31)
-        quote_w = max(40, min(shared_quote_w if shared_quote_w > 0 else pref_quote, max_quote))
-        self.quote_box.setFixedWidth(quote_w)
+        # 按窗口可用内容宽度精确约束左/中/右三区，保证 165px 极窄完整模式下也绝不裁切右侧涨跌幅/现价
+        # 24 = 卡片左右外边距(16) + 列表边框(2) + rows_layout左右内边距(6)
+        inner_row_w = max(84, window_width - 24 - m["pad_x"] * 2 - m["spacing"] * (1 if self._minimal_mode else 2))
+        min_spark = 18 if (not self._minimal_mode and window_width < 195) else (20 if window_width < 210 else 44)
 
-        max_left = int(window_width * (0.48 if self._minimal_mode else 0.39))
-        min_left = 46 if (not self._minimal_mode and window_width < 205) else 52
-        raw_left = shared_left_w if shared_left_w > 0 else pref_left
-        left_w = max(min_left, min(raw_left, max_left))
+        if self._minimal_mode:
+            quote_w = 40
+            self.quote_box.setFixedWidth(quote_w)
+            # 极简模式无右侧报价列，名称区可占用略多宽度（最多 56%），避免 6~8 字名称在默认宽度下被截断
+            max_left = min(int(window_width * 0.56), max(46, inner_row_w - min_spark))
+            min_left = 46 if window_width < 195 else 52
+            raw_left = shared_left_w if shared_left_w > 0 else pref_left
+            left_w = max(min_left, min(raw_left, max_left))
+        else:
+            raw_quote = shared_quote_w if shared_quote_w > 0 else pref_quote
+            max_quote = max(46, int(window_width * (0.34 if window_width < 195 else 0.31)))
+            quote_w = max(40, min(raw_quote, max_quote))
+            min_left = 42 if window_width < 195 else (46 if window_width < 205 else 52)
+            max_left_by_budget = max(min_left, inner_row_w - quote_w - min_spark)
+            if quote_w + min_left + min_spark > inner_row_w:
+                quote_w = max(40, inner_row_w - min_left - min_spark)
+                max_left_by_budget = min_left
+            self.quote_box.setFixedWidth(quote_w)
+
+            max_left = min(int(window_width * 0.39), max_left_by_budget)
+            raw_left = shared_left_w if shared_left_w > 0 else pref_left
+            left_w = max(min_left, min(raw_left, max_left))
         self.left_box.setFixedWidth(left_w)
-        self._avail_name_w = max(20, left_w - badge_sz - 3)
-        self.sparkline.setMinimumWidth(20 if window_width < 210 else 44)
+        self._avail_name_w = max(16, left_w - badge_sz - 4)
+        self.sparkline.setMinimumWidth(min_spark)
 
         self.name_label.setText(self._elide_name(self._name))
         self._position_delete_button()
@@ -634,6 +660,11 @@ class StockRowWidget(QWidget):
         q = self._last_quote
         if not q or q.price <= 0:
             self.pct_label.setText("--")
+            if self._last_pct_color != self._theme.market_flat:
+                self._last_pct_color = self._theme.market_flat
+                self.pct_label.setStyleSheet(
+                    f"QLabel#StockPct {{ color: {self._theme.market_flat}; background: transparent; }}"
+                )
             self.price_label.setText("--")
             wait_tip = f"{self._name} ({self._code})\n等待行情数据…"
             self.left_box.setToolTip(wait_tip)
@@ -723,7 +754,7 @@ class StockRowWidget(QWidget):
             other_groups = self._groups_provider()
             if other_groups:
                 mv_menu = QMenu("移动到分组", menu)
-                mv_menu.setStyleSheet(menu.styleSheet())
+                style_win11_menu(mv_menu, self._theme)
                 for gid, gname in other_groups:
                     act_mv = QAction(gname, mv_menu)
                     act_mv.triggered.connect(

@@ -21,12 +21,14 @@ from market_api import SearchResult, get_cached_board_secid, resolve_board_secid
 from win11_theme import (
     FONT_UI_FAMILY,
     FONT_UI_PRIMARY,
+    FONT_UI_SMALL_FAMILY,
     FluentTheme,
     apply_win11_backdrop,
     build_fluent_theme,
     clear_backdrop_background,
     fluent_input_qss,
     is_win11_or_newer,
+    make_ui_font,
     prepare_backdrop_widget,
     scrollbar_qss,
 )
@@ -43,7 +45,7 @@ class _FluentSearchItemDelegate(QStyledItemDelegate):
         self._theme = theme
 
     def sizeHint(self, option, index) -> QSize:  # noqa: N802
-        return QSize(option.rect.width(), 32)
+        return QSize(option.rect.width(), 38)
 
     def paint(self, painter: QPainter, option, index) -> None:  # noqa: N802
         t = self._theme
@@ -78,23 +80,25 @@ class _FluentSearchItemDelegate(QStyledItemDelegate):
             painter.setBrush(Qt.NoBrush)
             painter.drawRoundedRect(rect.adjusted(0.5, 0.5, -0.5, -0.5), 4.0, 4.0)
 
-        # 3. 文本 + 右侧独立「已添加」强调色标记
+        # 3. 文本 + 右侧独立「已添加」强调色标记（Win11 Body 14px + Caption Strong 12px）
         raw_text = str(index.data(Qt.DisplayRole) or "")
         added = bool(index.data(Qt.UserRole + 1))
-        font = QFont(FONT_UI_PRIMARY)
-        font.setPixelSize(12)
-        painter.setFont(font)
+        font = make_ui_font(14)
         fm = QFontMetrics(font)
 
         right_pad = 10.0
         if added:
+            badge_font = make_ui_font(12, QFont.DemiBold)
+            bfm = QFontMetrics(badge_font)
             badge_txt = "✓ 已添加"
-            bw = fm.horizontalAdvance(badge_txt) + 6
+            bw = bfm.horizontalAdvance(badge_txt) + 6
             badge_rect = QRectF(rect.right() - bw - 6, rect.top(), bw, rect.height())
+            painter.setFont(badge_font)
             painter.setPen(QColor(t.accent_text_primary))
             painter.drawText(badge_rect, Qt.AlignRight | Qt.AlignVCenter, badge_txt)
             right_pad = bw + 14.0
 
+        painter.setFont(font)
         text_rect = QRectF(rect.left() + 11.0, rect.top(), max(20.0, rect.width() - 11.0 - right_pad), rect.height())
         elided = fm.elidedText(raw_text, Qt.ElideRight, int(text_rect.width()))
         painter.setPen(QColor(255, 255, 255, 240) if t.is_dark else QColor(0, 0, 0, 228))
@@ -167,7 +171,7 @@ class SearchStockDialog(QDialog):
             prepare_backdrop_widget(self)
         else:
             self.setAttribute(Qt.WA_TranslucentBackground)
-        self.setFixedSize(336, 396)
+        self.setFixedSize(344, 420)
 
         self._debounce = QTimer(self)
         self._debounce.setSingleShot(True)
@@ -213,20 +217,24 @@ class SearchStockDialog(QDialog):
             self._backdrop_active = res.ok
         self._sync_card_style()
         self._title_label.setStyleSheet(f"color: {t.text_primary}; background: transparent;")
+        self._title_label.setFont(make_ui_font(18, QFont.DemiBold))
         self._close_btn.setStyleSheet(
             f"""
             QPushButton {{
                 color: {t.text_secondary}; background: transparent; border: none;
-                font-family: {FONT_UI_FAMILY}; font-size: 12px; border-radius: 4px;
+                font-family: {FONT_UI_SMALL_FAMILY}; font-size: 12px; border-radius: 4px;
             }}
             QPushButton:hover {{
                 color: #FFFFFF; background: {t.danger_hover_bg};
             }}
+            QPushButton:pressed {{
+                color: #FFFFFF; background: #B3261E;
+            }}
             """
         )
-        self.input_edit.setStyleSheet(fluent_input_qss(t, font_px=12, pill=True, height_px=34))
+        self.input_edit.setStyleSheet(fluent_input_qss(t, font_px=14, pill=True, height_px=36))
         self.status_label.setStyleSheet(
-            f"color: {t.text_secondary}; font-size: 11px; font-family: {FONT_UI_FAMILY}; background: transparent;"
+            f"color: {t.text_secondary}; font-size: 12px; font-family: {FONT_UI_SMALL_FAMILY}; background: transparent;"
         )
         self._delegate.set_theme(t)
         self.list_widget.setStyleSheet(
@@ -239,7 +247,7 @@ class SearchStockDialog(QDialog):
                 outline: none;
                 color: {t.text_primary};
                 font-family: {FONT_UI_FAMILY};
-                font-size: 12px;
+                font-size: 14px;
             }}
             {scrollbar_qss(t, width=4)}
             """
@@ -258,23 +266,24 @@ class SearchStockDialog(QDialog):
         outer.addWidget(card)
 
         layout = QVBoxLayout(card)
-        layout.setContentsMargins(16, 14, 16, 14)
-        layout.setSpacing(10)
+        layout.setContentsMargins(16, 16, 16, 16)
+        layout.setSpacing(12)
 
         # 顶栏
         header = QHBoxLayout()
         header.setContentsMargins(0, 0, 0, 0)
+        header.setSpacing(8)
         title_txt = (
             f"添加自选 →「{self._group_name}」"
             if self._group_name
             else "添加自选（板块 / A股 / 港股 / 美股）"
         )
         title = QLabel(title_txt, card)
-        title.setFont(QFont(FONT_UI_PRIMARY, 10, QFont.DemiBold))
+        title.setFont(make_ui_font(18, QFont.DemiBold))
         self._title_label = title
 
         close_btn = QPushButton("✕", card)
-        close_btn.setFixedSize(26, 24)
+        close_btn.setFixedSize(32, 28)
         close_btn.setCursor(Qt.PointingHandCursor)
         close_btn.clicked.connect(self.close)
         self._close_btn = close_btn
@@ -288,14 +297,16 @@ class SearchStockDialog(QDialog):
         self.input_edit = QLineEdit(card)
         self.input_edit.setPlaceholderText("搜名称/代码/首字母：kc50 / 588710 / bdt / 茅台 / NVDA")
         self.input_edit.setClearButtonEnabled(True)
-        self.input_edit.setFixedHeight(34)
+        self.input_edit.setFixedHeight(36)
         self.input_edit.textChanged.connect(self._on_text_changed)
         self.input_edit.returnPressed.connect(self._on_return_pressed)
         layout.addWidget(self.input_edit)
 
         # 状态提示
-        self.status_label = QLabel("支持搜索同花顺行业/概念板块、A股、ETF、指数、港股、美股", card)
+        self.status_label = QLabel("", card)
+        self.status_label.setMinimumHeight(18)
         layout.addWidget(self.status_label)
+        self._default_status_text = "可搜板块 / A股 / ETF / 指数 / 港股 / 美股"
 
         # 搜索结果列表（WinUI 3 8px 柔和层面板 + 自定义 Delegate）
         self.list_widget = QListWidget(card)
@@ -309,6 +320,7 @@ class SearchStockDialog(QDialog):
         layout.addWidget(self.list_widget, 1)
 
         self.apply_theme(t)
+        self.status_label.setText(self._default_status_text)
         self.input_edit.setFocus()
 
     def _on_text_changed(self, text: str) -> None:
@@ -316,7 +328,7 @@ class SearchStockDialog(QDialog):
             self._debounce.stop()
             self._req_seq += 1
             self.list_widget.clear()
-            self.status_label.setText("支持搜索同花顺行业/概念板块、A股、ETF、指数、港股、美股")
+            self.status_label.setText(self._default_status_text)
             return
         self.status_label.setText("搜索中…")
         self._debounce.start()

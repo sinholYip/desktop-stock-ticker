@@ -80,6 +80,9 @@ from win11_theme import (
     BackdropResult,
     FONT_UI_FAMILY,
     FONT_UI_PRIMARY,
+    FONT_UI_SEMIBOLD_FAMILY,
+    FONT_UI_SMALL_FAMILY,
+    FONT_UI_SMALL_SEMIBOLD_FAMILY,
     FluentTheme,
     apply_app_theme,
     apply_win11_backdrop,
@@ -90,6 +93,7 @@ from win11_theme import (
     fluent_secondary_btn_qss,
     get_hidden_taskbar_owner,
     is_win11_or_newer,
+    make_metric_font,
     make_ui_font,
     menu_qss,
     prepare_backdrop_widget,
@@ -808,11 +812,8 @@ class MainCardFrame(QFrame):
             p.setBrush(Qt.NoBrush)
             p.drawPath(card_path)
 
-        grip_pen = QPen(t.resize_grip, 1.0, Qt.SolidLine, Qt.RoundCap)
-        p.setPen(grip_pen)
-        wi, hi = self.width(), self.height()
-        p.drawLine(wi - 10, hi - 4, wi - 4, hi - 10)
-        p.drawLine(wi - 7, hi - 4, wi - 4, hi - 7)
+        # Windows 11 风格：不绘制系统窗口的斜纹缩放抓手，静置与悬停都保持卡片整洁；
+        # 窗口仍支持 8 方向拖拽缩放（光标自动切换为斜向双箭头）。
         p.end()
 
 
@@ -879,6 +880,7 @@ class GroupNameDialog(QDialog):
         self._theme: FluentTheme = theme or build_fluent_theme("system")
         self._uses_dwm: bool = is_win11_or_newer()
         self._backdrop_active: bool = False
+        self._drag_pos: QPoint | None = None
         t = self._theme
 
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.Dialog | Qt.WindowStaysOnTopHint)
@@ -895,11 +897,11 @@ class GroupNameDialog(QDialog):
         self._card = card
         outer.addWidget(card)
         lay = QVBoxLayout(card)
-        lay.setContentsMargins(16, 14, 16, 14)
-        lay.setSpacing(10)
+        lay.setContentsMargins(16, 16, 16, 16)
+        lay.setSpacing(12)
 
         lbl = QLabel(title, card)
-        lbl.setFont(QFont(FONT_UI_PRIMARY, 10, QFont.DemiBold))
+        lbl.setFont(make_ui_font(16, QFont.DemiBold))
         self._title_lbl = lbl
         lay.addWidget(lbl)
 
@@ -915,13 +917,15 @@ class GroupNameDialog(QDialog):
         row.setSpacing(8)
         row.addStretch()
         btn_cancel = QPushButton("取消", card)
-        btn_cancel.setFixedHeight(28)
+        btn_cancel.setFixedHeight(32)
+        btn_cancel.setMinimumWidth(68)
         btn_cancel.setCursor(Qt.PointingHandCursor)
         btn_cancel.clicked.connect(self.reject)
         self._btn_cancel = btn_cancel
 
         btn_ok = QPushButton("确定", card)
-        btn_ok.setFixedHeight(28)
+        btn_ok.setFixedHeight(32)
+        btn_ok.setMinimumWidth(68)
         btn_ok.setCursor(Qt.PointingHandCursor)
         btn_ok.clicked.connect(self.accept)
         self._btn_ok = btn_ok
@@ -955,9 +959,9 @@ class GroupNameDialog(QDialog):
             self._backdrop_active = res.ok
         self._sync_card_style()
         self._title_lbl.setStyleSheet(f"color: {t.text_primary}; background: transparent;")
-        self.edit.setStyleSheet(fluent_input_qss(t, font_px=12))
-        self._btn_cancel.setStyleSheet(fluent_secondary_btn_qss(t, height_px=28, font_px=11))
-        self._btn_ok.setStyleSheet(fluent_primary_btn_qss(t, height_px=28, font_px=11))
+        self.edit.setStyleSheet(fluent_input_qss(t, font_px=14))
+        self._btn_cancel.setStyleSheet(fluent_secondary_btn_qss(t, height_px=32, font_px=14))
+        self._btn_ok.setStyleSheet(fluent_primary_btn_qss(t, height_px=32, font_px=14))
         self.repaint()
 
     def showEvent(self, event) -> None:  # noqa: N802
@@ -975,6 +979,19 @@ class GroupNameDialog(QDialog):
 
     def group_name(self) -> str:
         return self.edit.text().strip()[:8]
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.LeftButton:
+            self._drag_pos = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+            event.accept()
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        if self._drag_pos is not None and event.buttons() & Qt.LeftButton:
+            self.move(event.globalPosition().toPoint() - self._drag_pos)
+            event.accept()
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        self._drag_pos = None
 
 
 class FloatingTickerWindow(QWidget):
@@ -1199,7 +1216,7 @@ class FloatingTickerWindow(QWidget):
         )
         self.empty_label.setObjectName("EmptyLabel")
         self.empty_label.setStyleSheet(
-            f"QLabel#EmptyLabel {{ color: {t.text_secondary}; font-size: 11px; font-family: {FONT_UI_FAMILY}; "
+            f"QLabel#EmptyLabel {{ color: {t.text_secondary}; font-size: 13px; font-family: {FONT_UI_FAMILY}; "
             f"background-color: {t.layer_bg}; border: 1px solid {t.layer_border}; border-radius: 8px; }}"
         )
         self.sse_bar.setStyleSheet(
@@ -1309,14 +1326,15 @@ class FloatingTickerWindow(QWidget):
         self._outer_layout.addWidget(self.edge_strip)
 
         root = QVBoxLayout(self.card)
-        root.setContentsMargins(7, 6, 7, 7)
-        root.setSpacing(5)
+        root.setContentsMargins(self.ROOT_PAD_X, self.ROOT_PAD_TOP, self.ROOT_PAD_X, self.ROOT_PAD_BOTTOM)
+        root.setSpacing(self.ROOT_SPACING)
 
-        # Windows 11 Fluent 紧凑顶栏（左侧 NavigationView 风格分组标签 + 右侧 Fluent Subtle 图标按钮）
+        # Windows 11 Fluent 紧凑顶栏：左侧 NavigationView 风格分组标签，右侧 CommandBar 风格 Subtle 图标按钮
         self.header_bar = QWidget(self.card)
-        self.header_bar.setFixedHeight(20)
-        header_layout = QHBoxLayout(self.header_bar)
-        header_layout.setContentsMargins(1, 0, 1, 0)
+        self.header_bar.setFixedHeight(22)
+        self._header_layout = QHBoxLayout(self.header_bar)
+        header_layout = self._header_layout
+        header_layout.setContentsMargins(0, 0, 0, 0)
         header_layout.setSpacing(2)
 
         self.group_bar = QWidget(self.header_bar)
@@ -1369,8 +1387,26 @@ class FloatingTickerWindow(QWidget):
 
         header_layout.addWidget(self.group_bar, 0, Qt.AlignVCenter)
         header_layout.addWidget(self.btn_group_more, 0, Qt.AlignVCenter)
-        header_layout.addStretch()
-        for btn in (self.btn_pin, self.btn_add, self.btn_mode, self.btn_refresh, self.btn_menu, self.btn_hide):
+        header_layout.addStretch(1)
+
+        # CommandBar 分隔线：把「置顶 / 添加 / 视图 / 刷新」等数据操作与外观类操作在视觉上分组
+        self._toolbar_divider = QFrame(self.header_bar)
+        self._toolbar_divider.setObjectName("ToolbarDivider")
+        self._toolbar_divider.setFixedWidth(1)
+        self._toolbar_divider.setFixedHeight(14)
+        self._toolbar_divider.setStyleSheet("QFrame#ToolbarDivider { background: transparent; border: none; }")
+        header_layout.addWidget(self._toolbar_divider, 0, Qt.AlignVCenter)
+
+        # 第一组：数据操作（置顶 Pin / 添加自选）
+        for btn in (self.btn_pin, self.btn_add):
+            header_layout.addWidget(btn, 0, Qt.AlignVCenter)
+        # 组内留白：Fluent CommandBar 组间距
+        self._toolbar_cluster_gap = QWidget(self.header_bar)
+        self._toolbar_cluster_gap.setFixedWidth(6)
+        self._toolbar_cluster_gap.setStyleSheet("background: transparent;")
+        header_layout.addWidget(self._toolbar_cluster_gap)
+        # 第二组：视图与窗口（显示模式 / 立即刷新 / 设置 / 收起）
+        for btn in (self.btn_mode, self.btn_refresh, self.btn_menu, self.btn_hide):
             header_layout.addWidget(btn, 0, Qt.AlignVCenter)
         root.addWidget(self.header_bar)
 
@@ -1387,7 +1423,7 @@ class FloatingTickerWindow(QWidget):
         self.list_container.setObjectName("ListContainer")
         self.list_container.setStyleSheet("QWidget#ListContainer { background: transparent; }")
         self.rows_layout = QVBoxLayout(self.list_container)
-        self.rows_layout.setContentsMargins(2, 2, 2, 2)
+        self.rows_layout.setContentsMargins(3, 3, 3, 3)
         self.rows_layout.setSpacing(2)
         self.scroll_area.setWidget(self.list_container)
         root.addWidget(self.scroll_area, 1)
@@ -1415,11 +1451,11 @@ class FloatingTickerWindow(QWidget):
 
         self.sse_title_label = QLabel("两市额", self.sse_left_box)
         self.sse_title_label.setObjectName("SseTitle")
-        self.sse_title_label.setFont(make_ui_font(11, QFont.Medium))
+        self.sse_title_label.setFont(make_ui_font(11, QFont.Normal))
 
         self.sse_diff_label = QLabel("--", self.sse_left_box)
         self.sse_diff_label.setObjectName("SseDiff")
-        self.sse_diff_label.setFont(make_ui_font(10, QFont.Normal))
+        self.sse_diff_label.setFont(make_metric_font(10, QFont.Normal))
         self.sse_diff_label.setStyleSheet(f"QLabel#SseDiff {{ color: {self._theme.text_secondary}; background: transparent; }}")
 
         sse_label_col_layout.addWidget(self.sse_title_label)
@@ -1438,13 +1474,13 @@ class FloatingTickerWindow(QWidget):
         self.sse_amt_label = QLabel("--", self.sse_right_box)
         self.sse_amt_label.setObjectName("SseAmt")
         self.sse_amt_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        self.sse_amt_label.setFont(make_ui_font(11, QFont.Bold))
+        self.sse_amt_label.setFont(make_metric_font(11, QFont.DemiBold))
         self.sse_amt_label.setStyleSheet(f"QLabel#SseAmt {{ color: {self._theme.sse_amt_hex}; background: transparent; }}")
 
         self.sse_pred_label = QLabel("预--", self.sse_right_box)
         self.sse_pred_label.setObjectName("SsePred")
         self.sse_pred_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        self.sse_pred_label.setFont(make_ui_font(10, QFont.Normal))
+        self.sse_pred_label.setFont(make_metric_font(10, QFont.Normal))
         self.sse_pred_label.setStyleSheet(f"QLabel#SsePred {{ color: {self._theme.sse_pred_hex}; background: transparent; }}")
 
         sse_right_layout.addWidget(self.sse_amt_label)
@@ -1459,6 +1495,45 @@ class FloatingTickerWindow(QWidget):
         self._apply_static_surface_styles()
         self._update_mode_button_style()
         self._set_toolbar_muted(True)
+
+    # ---- Windows 11 Fluent 4/8px 栅格度量 ----
+    # 窗口宽 < 220 走紧凑档（贴近 WinUI 3 Compact 密度），>= 300 走标准档。
+    ROOT_PAD_X = 8
+    ROOT_PAD_TOP = 6
+    ROOT_PAD_BOTTOM = 8
+    ROOT_SPACING = 6
+
+    @staticmethod
+    def _header_metrics(win_w: int) -> dict:
+        """按窗口宽度返回顶栏密度档位（按钮触达区、图标尺寸、顶栏高度、分组标签规格）。"""
+        if win_w >= 300:
+            btn, icon, bar_h = 24, 14, 28
+        elif win_w >= 220:
+            btn, icon, bar_h = 22, 13, 26
+        else:
+            # 工具区须让位给分组标签：165px 极窄下 6 个 18px 按钮恰好不挤压标签
+            btn, icon, bar_h = 18, 12, 22
+        tab_h = 24 if win_w >= 280 else (22 if win_w >= 220 else 20)
+        if win_w < 180:
+            tab_extra_w, tab_pad_x, more_w = 6, 2, 10
+        else:
+            tab_extra_w = 12 if win_w >= 190 else 9
+            tab_pad_x = 6 if win_w >= 280 else (4 if win_w >= 190 else 3)
+            more_w = 18 if win_w >= 220 else 15
+        return {
+            "btn": btn,
+            "icon": icon,
+            "bar_h": bar_h,
+            "gap": 1 if win_w < 180 else 2,
+            "cluster_gap": 6,
+            "tab_h": tab_h,
+            "tab_font": 13 if win_w >= 280 else (12 if win_w >= 190 else 11),
+            "tab_pad_x": tab_pad_x,
+            "tab_extra_w": tab_extra_w,
+            "tab_spacing": 1 if win_w < 180 else 2,
+            "tab_min_w": 14 if win_w < 180 else 18,
+            "more_w": more_w,
+        }
 
     def _make_icon_btn(self, text: str, tooltip: str, slot) -> QPushButton:
         btn = QPushButton(text, self.header_bar)
@@ -1488,7 +1563,7 @@ class FloatingTickerWindow(QWidget):
             btn = FluentGroupTabButton(display, self.group_bar)
             btn.setCursor(Qt.PointingHandCursor)
             btn.setAttribute(Qt.WA_AlwaysShowToolTips, True)
-            btn.setFixedHeight(20 if self.width() >= 280 else 18)
+            btn.setFixedHeight(self._header_metrics(self.width())["tab_h"])
             btn.setContextMenuPolicy(Qt.CustomContextMenu)
             sched_txt = sched_labels.get(g.get("schedule", "none"), "手动分组")
             btn.setToolTip(f"分组「{gname}」（{len(g.get('stocks', []))} 只 · {sched_txt}）\n点击切换 / 顶栏滚轮切组 / 右键管理")
@@ -1506,10 +1581,11 @@ class FloatingTickerWindow(QWidget):
         t = self._theme
         active_id = str(self.cfg.get("active_group_id") or "")
         win_w = max(self.MIN_WIDTH, self.width())
+        hm = self._header_metrics(win_w)
         wide = win_w >= 280
-        font_px = 11 if wide else 10
-        btn_h = 21 if wide else 19
-        btn_sz = 20 if wide else 18
+        font_px = hm["tab_font"]
+        btn_h = hm["tab_h"]
+        btn_sz = hm["btn"]
         groups = self.cfg.get("groups", [])
         if not groups:
             if hasattr(self, "btn_group_more"):
@@ -1517,13 +1593,18 @@ class FloatingTickerWindow(QWidget):
             return
 
         # 精确计算左侧分组栏可用像素宽度，避免分组增多或窗口变窄时文字被压扁或变成 "..."
-        compact_tab = win_w < 210
-        tab_pad_x = 4 if compact_tab else 6
-        tab_extra_w = 10 if compact_tab else 14
-        right_tools_w = 6 * btn_sz + 5 * 2 + 2
-        chrome_w = 16 if self._uses_dwm else 20
+        tab_pad_x = hm["tab_pad_x"]
+        tab_extra_w = hm["tab_extra_w"]
+        # 右侧工具区按实际布局需求估算：6 个图标按钮 + 按钮间距 + 组内留白 + CommandBar 分隔线(含两侧间距)
+        cluster_gap = hm["cluster_gap"] if win_w >= 240 else 0
+        divider_w = (1 + hm["gap"] * 2) if win_w >= 240 else 0
+        right_tools_w = 6 * btn_sz + 5 * hm["gap"] + cluster_gap + divider_w
+        chrome_w = self.ROOT_PAD_X * 2 + (0 if self._uses_dwm else 4)
         avail_w = max(36, win_w - chrome_w - right_tools_w)
-        spacing = 2
+        spacing = hm["tab_spacing"]
+        # header 内 QHBoxLayout 的 spacing 也随窄档位收紧（与预算推导保持同一数值）
+        if hasattr(self, "_header_layout") and self._header_layout.spacing() != hm["gap"]:
+            self._header_layout.setSpacing(hm["gap"])
 
         measure_font = make_ui_font(font_px, QFont.Weight.DemiBold)
         fm = QFontMetrics(measure_font)
@@ -1541,7 +1622,7 @@ class FloatingTickerWindow(QWidget):
             full_name_map[gid] = gname
             display = gname[:4]
             display_map[gid] = display
-            req_w_map[gid] = max(18, fm.horizontalAdvance(display) + tab_extra_w)
+            req_w_map[gid] = max(hm["tab_min_w"], fm.horizontalAdvance(display) + tab_extra_w)
 
         def _fit_prefix_text(text: str, max_btn_w: int) -> tuple[str, int]:
             """极窄窗口下按字符前缀裁剪（至少保留 1 个完整字符，绝不整段变成 '...'）。"""
@@ -1549,9 +1630,9 @@ class FloatingTickerWindow(QWidget):
             for k in range(min(4, len(text)), 0, -1):
                 cand = text[:k]
                 if fm.horizontalAdvance(cand) <= inner_w:
-                    return cand, min(max_btn_w, max(18, fm.horizontalAdvance(cand) + tab_extra_w))
+                    return cand, min(max_btn_w, max(hm["tab_min_w"], fm.horizontalAdvance(cand) + tab_extra_w))
             cand = text[:1] if text else "组"
-            return cand, max(18, max_btn_w)
+            return cand, max(hm["tab_min_w"], max_btn_w)
 
         if not ordered_ids:
             if hasattr(self, "btn_group_more"):
@@ -1562,7 +1643,7 @@ class FloatingTickerWindow(QWidget):
             active_id = ordered_ids[0]
 
         total_all = sum(req_w_map[gid] for gid in ordered_ids) + max(0, len(ordered_ids) - 1) * spacing
-        more_w = 18 if wide else 15
+        more_w = hm["more_w"]
         has_overflow = total_all > avail_w and len(ordered_ids) > 1
         visible_ids: set[str] = set()
         width_override: dict[str, int] = {}
@@ -1571,12 +1652,12 @@ class FloatingTickerWindow(QWidget):
             visible_ids = set(ordered_ids)
             if total_all > avail_w and len(ordered_ids) == 1:
                 only_id = ordered_ids[0]
-                clamped = max(22, avail_w)
+                clamped = max(hm["tab_min_w"], avail_w)
                 fitted_txt, fitted_w = _fit_prefix_text(full_name_map[only_id], clamped)
                 display_map[only_id] = fitted_txt
                 width_override[only_id] = fitted_w
         else:
-            budget = max(22, avail_w - more_w - spacing)
+            budget = max(hm["tab_min_w"], avail_w - more_w - spacing)
             active_w = req_w_map[active_id]
             if active_w > budget:
                 fitted_txt, fitted_w = _fit_prefix_text(full_name_map[active_id], budget)
@@ -1614,6 +1695,8 @@ class FloatingTickerWindow(QWidget):
             is_active = gid == active_id
             btn.setChecked(is_active)
             btn.set_indicator(QColor(t.accent_indicator_hex), muted=muted)
+            tab_active_fam = FONT_UI_SMALL_SEMIBOLD_FAMILY if font_px <= 12 else FONT_UI_SEMIBOLD_FAMILY
+            tab_idle_fam = FONT_UI_SMALL_FAMILY if font_px <= 12 else FONT_UI_FAMILY
             if is_active:
                 # Windows 11 原生柔和半透明选中块 + 底部居中 12px 系统强调色微条（失焦/离鼠依然清晰可辨）
                 fg = t.text_secondary if muted else t.text_primary
@@ -1627,7 +1710,7 @@ class FloatingTickerWindow(QWidget):
                     f" border: 1px solid {bd};"
                     f" border-radius: 4px;"
                     f" padding: 0px {tab_pad_x}px 2px {tab_pad_x}px;"
-                    f" font-family: {FONT_UI_FAMILY};"
+                    f" font-family: {tab_active_fam};"
                     f" font-size: {font_px}px;"
                     f" font-weight: {weight};"
                     f"}}"
@@ -1649,9 +1732,9 @@ class FloatingTickerWindow(QWidget):
                     f" border: 1px solid transparent;"
                     f" border-radius: 4px;"
                     f" padding: 0px {tab_pad_x}px 2px {tab_pad_x}px;"
-                    f" font-family: {FONT_UI_FAMILY};"
+                    f" font-family: {tab_idle_fam};"
                     f" font-size: {font_px}px;"
-                    f" font-weight: 500;"
+                    f" font-weight: 400;"
                     f"}}"
                     f"QPushButton:hover {{"
                     f" color: {t.text_primary};"
@@ -1692,7 +1775,7 @@ class FloatingTickerWindow(QWidget):
 
     def _set_toolbar_muted(self, muted: bool) -> None:
         t = self._theme
-        btn_font_px = 11 if self.width() >= 280 else 10
+        btn_font_px = self._header_metrics(max(self.MIN_WIDTH, self.width()))["tab_font"]
         pinned = bool(self.cfg.get("always_on_top", False))
         minimal = bool(self.cfg.get("minimal_mode", True))
         active_gid = str(self.cfg.get("active_group_id") or "")
@@ -1888,25 +1971,47 @@ class FloatingTickerWindow(QWidget):
         if not self._initializing:
             self._apply_responsive_layout()
 
+    _BASE_WIDTH_MINIMAL = 205.0
+    _BASE_WIDTH_FULL = 252.0
+
+    def _row_scale(self, win_w: int) -> float:
+        is_minimal = bool(self.cfg.get("minimal_mode", True))
+        base = self._BASE_WIDTH_MINIMAL if is_minimal else self._BASE_WIDTH_FULL
+        return max(0.88, min(1.45, win_w / base))
+
+    def _row_height_for(self, win_w: int) -> int:
+        """行高随宽度按 4px 栅格增长：极简 28→44，完整 32→48。"""
+        is_minimal = bool(self.cfg.get("minimal_mode", True))
+        w_scale = self._row_scale(win_w)
+        if is_minimal:
+            return max(28, min(44, int(round(28 * w_scale))))
+        return max(32, min(48, int(round(32 * w_scale))))
+
+    @staticmethod
+    def _sse_height_for(win_w: int) -> int:
+        """两市额栏高度：随窗口宽度按 4px 栅格增长（40 → 52）。"""
+        w_scale = max(0.88, min(1.45, win_w / 205.0))
+        return max(40, min(52, int(round(40 * w_scale))))
+
     def _auto_fit_height(self) -> None:
         count = len(self.cfg.get("stocks", []))
         w = int(self.cfg.get("window_width", 200))
         w = max(self.MIN_WIDTH, min(self.MAX_WIDTH, w))
-        is_minimal = bool(self.cfg.get("minimal_mode", True))
-        base_w = 205.0 if is_minimal else 252.0
-        w_scale = max(0.88, min(1.55, w / base_w))
-        row_h_est = (
-            max(25, min(42, int(round(26 * w_scale))))
-            if is_minimal
-            else max(29, min(44, int(round(30 * w_scale))))
-        ) + 2
-        sse_extra = (max(40, min(54, int(round(41 * w_scale)))) + 6) if bool(self.cfg.get("show_sse_volume", True)) else 0
-        header_h = 22 if w >= 280 else 21
+        row_h = self._row_height_for(w)
+        spacing = 2
+        header_h = self._header_metrics(w)["bar_h"]
+        show_sse = bool(self.cfg.get("show_sse_volume", True))
+        sse_h = (self._sse_height_for(w) + self.ROOT_SPACING) if show_sse else 0
+        outer_v = 0 if self._uses_dwm else 4
+        # 顶栏与列表之间 1 个 ROOT_SPACING；若显示两市额栏，sse_h 已包含列表与两市额之间的第 2 个 ROOT_SPACING
+        chrome_v = outer_v + self.ROOT_PAD_TOP + self.ROOT_PAD_BOTTOM + self.ROOT_SPACING
         if count == 0:
-            target_h = 52 + header_h + sse_extra
+            target_h = chrome_v + header_h + sse_h + 44
         else:
             visible_rows = min(count, 10)
-            target_h = 24 + header_h + visible_rows * row_h_est + sse_extra
+            # 2px QScrollArea 边框 + 6px rows_layout 上下内边距，保证首行与末行上下留白完全对称
+            list_chrome = 2 + 6
+            target_h = chrome_v + header_h + sse_h + list_chrome + visible_rows * row_h + max(0, visible_rows - 1) * spacing
         target_h = max(self.MIN_HEIGHT, min(self.MAX_HEIGHT, target_h))
         if self._edge_collapsed or self._edge_animating:
             if self._expanded_geom.isValid():
@@ -1921,42 +2026,52 @@ class FloatingTickerWindow(QWidget):
         win_w = max(self.MIN_WIDTH, self.width())
         win_h = max(self.MIN_HEIGHT, self.height())
 
-        # 顶栏随宽度轻微自适应
-        header_h = 22 if win_w >= 280 else 21
-        btn_sz = 20 if win_w >= 280 else 18
+        # 顶栏：按窗口宽度切换 WinUI 3 紧凑/标准密度档位
+        hm = self._header_metrics(win_w)
+        header_h = hm["bar_h"]
+        btn_sz = hm["btn"]
         self.header_bar.setFixedHeight(header_h)
         for btn in (self.btn_pin, self.btn_add, self.btn_mode, self.btn_refresh, self.btn_menu, self.btn_hide):
             btn.setFixedSize(btn_sz, btn_sz)
-        icon_sz = QSize(13 if win_w >= 280 else 12, 13 if win_w >= 280 else 12)
+        icon_sz = QSize(hm["icon"], hm["icon"])
         for btn in (self.btn_pin, self.btn_add, self.btn_mode, self.btn_refresh, self.btn_menu, self.btn_hide):
             btn.setIconSize(icon_sz)
+        self._toolbar_cluster_gap.setFixedWidth(hm["cluster_gap"])
+        self._toolbar_cluster_gap.setVisible(win_w >= 240)
+        self._toolbar_divider.setVisible(win_w >= 240)
+        self._toolbar_divider.setFixedHeight(max(12, header_h - 14))
+        t = self._theme
+        div_col = "rgba(255, 255, 255, 0.10)" if t.is_dark else "rgba(0, 0, 0, 0.09)"
+        self._toolbar_divider.setStyleSheet(f"QFrame#ToolbarDivider {{ background: {div_col}; border: none; border-radius: 0px; }}")
         self._update_group_tab_styles(muted=not self._hovered)
 
         # 按窗口宽度柔和自适应行高与底部栏高度（拉高窗口只增加可容纳条数，不会拉散行间距！）
-        is_minimal = bool(self.cfg.get("minimal_mode", True))
-        base_w = 205.0 if is_minimal else 252.0
-        w_scale = max(0.88, min(1.55, win_w / base_w))
+        w_scale = max(0.88, min(1.45, self._row_scale(win_w)))
 
         show_sse = bool(self.cfg.get("show_sse_volume", True))
         stocks_count = len(self._rows)
-        fixed_chrome = 14 + header_h
+        outer_v = 0 if self._uses_dwm else 4
+        fixed_chrome = (
+            outer_v
+            + self.ROOT_PAD_TOP
+            + self.ROOT_PAD_BOTTOM
+            + self.ROOT_SPACING * (2 if show_sse else 1)
+            + header_h
+            + 2
+        )
 
         if show_sse:
-            sse_h = max(40, min(54, int(round(41 * w_scale))))
+            sse_h = self._sse_height_for(win_w)
             self.sse_bar.setFixedHeight(sse_h)
         else:
             sse_h = 0
 
-        avail_list_h = max(24, win_h - fixed_chrome - sse_h - 4)
+        avail_list_h = max(24, win_h - fixed_chrome - sse_h)
         if stocks_count > 0:
             spacing = 2
             self.rows_layout.setSpacing(spacing)
-            row_h = (
-                max(25, min(42, int(round(26 * w_scale))))
-                if is_minimal
-                else max(29, min(44, int(round(30 * w_scale))))
-            )
-            total_needed = stocks_count * row_h + max(0, stocks_count - 1) * spacing + 2
+            row_h = self._row_height_for(win_w)
+            total_needed = stocks_count * row_h + max(0, stocks_count - 1) * spacing + 6
             self.scroll_area.setVerticalScrollBarPolicy(
                 Qt.ScrollBarAsNeeded if total_needed > avail_list_h else Qt.ScrollBarAlwaysOff
             )
@@ -1974,7 +2089,7 @@ class FloatingTickerWindow(QWidget):
         else:
             self.scroll_area.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
 
-        # 底部两市成交额栏内部字号/宽度自适应（整数像素 Microsoft YaHei UI，确保极窄下清晰锐利且绝不裁底）
+        # 底部两市成交额栏内部字号/宽度自适应（Windows 11 Segoe UI Variable + tnum 等宽数字）
         if show_sse:
             s_factor = max(0.92, min(1.38, min(sse_h / 41.0, win_w / 205.0)))
             pad_x = 4 if win_w < 195 else 6
@@ -1984,7 +2099,7 @@ class FloatingTickerWindow(QWidget):
             self._sse_layout.setSpacing(sse_spacing)
 
             title_px = max(11, min(14, int(round(11.6 * s_factor))))
-            self.sse_title_label.setFont(make_ui_font(title_px, QFont.Medium))
+            self.sse_title_label.setFont(make_ui_font(title_px, QFont.Normal))
 
             if win_w >= 285:
                 self.sse_title_label.setText("两市成交额")
@@ -1992,10 +2107,10 @@ class FloatingTickerWindow(QWidget):
                 self.sse_title_label.setText("两市额")
 
             amt_px = max(11, min(15, int(round(12.2 * s_factor))))
-            self.sse_amt_label.setFont(make_ui_font(amt_px, QFont.Bold))
+            self.sse_amt_label.setFont(make_metric_font(amt_px, QFont.DemiBold))
 
             sub_px = max(10, min(13, int(round(10.8 * s_factor))))
-            sub_font = make_ui_font(sub_px, QFont.Normal)
+            sub_font = make_metric_font(sub_px, QFont.Normal)
             self.sse_diff_label.setFont(sub_font)
             self.sse_pred_label.setFont(sub_font)
             self.sse_diff_label.setVisible(sse_h >= 34)
@@ -2031,9 +2146,15 @@ class FloatingTickerWindow(QWidget):
         left_w = left_text_w + 3
         right_w = right_text_w + 4
 
-        # sse_bar 可用内部宽度 = 窗口宽 - 外边距 - 卡片边距 - sse边框 - 左右内边距
-        inner_w = max(80, w - (16 if self._uses_dwm else 20) - pad_x * 2)
+        # sse_bar 可用内部宽度 = 窗口宽 - 卡片外边距 - sse边框(2) - sse左右内边距
+        inner_w = max(80, w - self.ROOT_PAD_X * 2 - (0 if self._uses_dwm else 4) - 2 - pad_x * 2)
         avail_spark = inner_w - left_w - right_w - spacing * 2
+        if avail_spark < 20:
+            # 极窄或超大数值时隐藏曲线，并确保左右文字总宽不溢出 sse_bar
+            max_sum = max(60, inner_w - spacing)
+            if left_w + right_w > max_sum:
+                right_w = min(right_w, max(44, max_sum - min(left_w, 46)))
+                left_w = max(34, max_sum - right_w)
 
         self.sse_left_box.setFixedWidth(left_w)
         self.sse_right_box.setFixedWidth(right_w)
@@ -2483,7 +2604,7 @@ class FloatingTickerWindow(QWidget):
 
         # 极简分组管理子菜单
         grp_menu = QMenu("分组管理", menu)
-        grp_menu.setStyleSheet(menu.styleSheet())
+        style_win11_menu(grp_menu, self._theme)
         grp_action_group = QActionGroup(grp_menu)
         active_gid = str(self.cfg.get("active_group_id") or "")
         sched_tag = {"cn": "白天", "us": "夜间", "none": ""}
@@ -2516,7 +2637,7 @@ class FloatingTickerWindow(QWidget):
         grp_menu.addAction(act_ren_grp)
 
         sched_menu = QMenu("当前分组时段绑定", grp_menu)
-        sched_menu.setStyleSheet(menu.styleSheet())
+        style_win11_menu(sched_menu, self._theme)
         sched_group = QActionGroup(sched_menu)
         cur_sched = cur_g.get("schedule", "none")
         for s_key, s_label in (
@@ -2569,7 +2690,7 @@ class FloatingTickerWindow(QWidget):
             cur_sens = "medium"
         sens_short = "无" if cur_sens == "off" else self.ANOMALY_SENSITIVITY_SPECS[cur_sens]["short"]
         anomaly_menu = QMenu(f"异动扫光提醒（{sens_short}）", menu)
-        anomaly_menu.setStyleSheet(menu.styleSheet())
+        style_win11_menu(anomaly_menu, self._theme)
 
         sens_group = QActionGroup(anomaly_menu)
         act_off = QAction("无 · 关闭异动提醒", anomaly_menu)
@@ -2711,7 +2832,7 @@ class FloatingTickerWindow(QWidget):
         menu.addMenu(mat_menu)
 
         rf_menu = QMenu("刷新频率", menu)
-        rf_menu.setStyleSheet(menu.styleSheet())
+        style_win11_menu(rf_menu, self._theme)
         rf_group = QActionGroup(rf_menu)
         current_rf = int(self.cfg.get("refresh_seconds", 5))
         for sec in (3, 5, 10, 30):
@@ -3029,6 +3150,7 @@ class FloatingTickerWindow(QWidget):
 
         pos = self.btn_group_more.mapToGlobal(QPoint(0, self.btn_group_more.height() + 3))
         menu.exec(pos)
+        menu.deleteLater()
         QTimer.singleShot(0, self._sync_hover_and_edge_after_popup)
 
     def _show_group_context_menu(self, group_id: str, global_pos: QPoint) -> None:
@@ -3042,7 +3164,7 @@ class FloatingTickerWindow(QWidget):
         menu.addAction(act_ren)
 
         sched_menu = QMenu("定时段自动切换", menu)
-        sched_menu.setStyleSheet(menu.styleSheet())
+        style_win11_menu(sched_menu, self._theme)
         sched_group = QActionGroup(sched_menu)
         cur_sched = target.get("schedule", "none")
         for s_key, s_label in (
@@ -3072,13 +3194,26 @@ class FloatingTickerWindow(QWidget):
         menu.deleteLater()
         self._sync_hover_and_edge_after_popup()
 
+    def _place_centered_dialog(self, dlg: QDialog) -> None:
+        """将紧凑弹窗居中于主窗并约束在当前屏幕可用区内，防止贴边状态下弹窗跑出屏幕外。"""
+        dlg.adjustSize()
+        center = self.frameGeometry().center()
+        x = center.x() - dlg.width() // 2
+        y = center.y() - dlg.height() // 2
+        screen = QApplication.screenAt(center) or QApplication.primaryScreen()
+        if screen is not None:
+            avail = screen.availableGeometry()
+            x = max(avail.left() + 8, min(x, avail.right() - dlg.width() - 8))
+            y = max(avail.top() + 8, min(y, avail.bottom() - dlg.height() - 8))
+        dlg.move(x, y)
+
     def _create_new_group(self) -> None:
         self._modal_open = True
         dlg = None
         try:
             dlg = GroupNameDialog("新建分组", "", theme=self._theme, parent=self)
             self._active_dialog = dlg
-            dlg.move(self.frameGeometry().center() - QPoint(dlg.width() // 2, 60))
+            self._place_centered_dialog(dlg)
             if dlg.exec() == QDialog.Accepted:
                 name = dlg.group_name()
                 if not name:
@@ -3102,7 +3237,7 @@ class FloatingTickerWindow(QWidget):
         try:
             dlg = GroupNameDialog("重命名分组", str(target.get("name") or ""), theme=self._theme, parent=self)
             self._active_dialog = dlg
-            dlg.move(self.frameGeometry().center() - QPoint(dlg.width() // 2, 60))
+            self._place_centered_dialog(dlg)
             if dlg.exec() == QDialog.Accepted:
                 name = dlg.group_name()
                 if not name:

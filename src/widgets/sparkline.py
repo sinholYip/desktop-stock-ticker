@@ -3,6 +3,7 @@ from __future__ import annotations
 from PySide6.QtCore import QPoint, QPointF, QRectF, Qt
 from PySide6.QtGui import (
     QColor,
+    QFont,
     QLinearGradient,
     QPainter,
     QPainterPath,
@@ -11,7 +12,7 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import QApplication, QLabel, QSizePolicy, QVBoxLayout, QWidget
 
-from win11_theme import FONT_MONO_FAMILY, FluentTheme, build_fluent_theme
+from win11_theme import FluentTheme, build_fluent_theme, make_metric_font
 
 
 class _CrosshairHud(QWidget):
@@ -52,6 +53,9 @@ class _CrosshairHud(QWidget):
         lay.setContentsMargins(0, 0, 0, 0)
         self._label = QLabel("", self)
         self._label.setTextFormat(Qt.RichText)
+        hud_font = make_metric_font(12, QFont.Normal)
+        hud_font.setFamilies(["Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI"])
+        self._label.setFont(hud_font)
         lay.addWidget(self._label)
         self.apply_theme(self._active_theme or build_fluent_theme("system"))
 
@@ -63,9 +67,7 @@ class _CrosshairHud(QWidget):
                 color: {theme.text_primary};
                 border: 1px solid {theme.hud_border};
                 border-radius: 4px;
-                padding: 3px 8px;
-                font-family: {FONT_MONO_FAMILY};
-                font-size: 11px;
+                padding: 4px 8px;
             }}
             """
         )
@@ -384,7 +386,7 @@ class SparklineWidget(QWidget):
                     dc = t.market_flat
                 diff_html = f'&nbsp;<span style="color:{dc};font-weight:600">{sign}{diff_yi:.0f}亿</span>'
             time_html = f'<span style="color:{t.hud_time_hex}">{t_txt}</span>&nbsp;&nbsp;' if t_txt else ""
-            html = f'{time_html}<span style="color:{t.hud_val_hex};font-weight:700">今{cur_txt}</span>{diff_html}'
+            html = f'{time_html}<span style="color:{t.hud_val_hex};font-weight:600">今{cur_txt}</span>{diff_html}'
         else:
             p = self._prices[idx]
             pre = self._pre_close if self._pre_close > 0 else self._prices[0]
@@ -400,8 +402,8 @@ class SparklineWidget(QWidget):
             time_html = f'<span style="color:{t.hud_time_hex}">{t_txt}</span>&nbsp;&nbsp;' if t_txt else ""
             html = (
                 f'{time_html}'
-                f'<span style="color:{t.hud_val_hex};font-weight:700">{p:.{dec}f}</span>&nbsp;&nbsp;'
-                f'<span style="color:{pc};font-weight:700">{sign}{pct:.2f}%</span>'
+                f'<span style="color:{t.hud_val_hex};font-weight:600">{p:.{dec}f}</span>&nbsp;&nbsp;'
+                f'<span style="color:{pc};font-weight:600">{sign}{pct:.2f}%</span>'
             )
 
         _CrosshairHud.set_global_theme(t)

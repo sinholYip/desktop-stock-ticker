@@ -9,10 +9,17 @@ from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor, QFont, QPalette
 from PySide6.QtWidgets import QApplication, QMenu, QToolTip, QWidget
 
-FONT_UI_FAMILY = "'Microsoft YaHei UI', 'Segoe UI Variable Text', 'Segoe UI'"
-FONT_UI_PRIMARY = "Microsoft YaHei UI"
-FONT_UI_FAMILIES = ("Microsoft YaHei UI", "Segoe UI Variable Text", "Segoe UI")
-FONT_MONO_FAMILY = "'Microsoft YaHei UI', 'Segoe UI', 'Consolas'"
+FONT_UI_FAMILY = "'Segoe UI Variable Text', 'Segoe UI Variable', 'Segoe UI', 'Microsoft YaHei UI'"
+FONT_UI_SEMIBOLD_FAMILY = "'Segoe UI Variable Text Semibold', 'Segoe UI Variable', 'Segoe UI Semibold', 'Microsoft YaHei UI'"
+FONT_UI_SMALL_FAMILY = "'Segoe UI Variable Small', 'Segoe UI Variable', 'Segoe UI', 'Microsoft YaHei UI'"
+FONT_UI_SMALL_SEMIBOLD_FAMILY = "'Segoe UI Variable Small Semibold', 'Segoe UI Variable', 'Segoe UI Semibold', 'Microsoft YaHei UI'"
+FONT_UI_DISPLAY_SEMIBOLD_FAMILY = "'Segoe UI Variable Display Semibold', 'Segoe UI Variable Display', 'Segoe UI Variable', 'Segoe UI Semibold', 'Microsoft YaHei UI'"
+FONT_UI_VARIABLE_FAMILY = "'Segoe UI Variable', 'Segoe UI', 'Microsoft YaHei UI'"
+FONT_UI_PRIMARY = "Segoe UI Variable Text"
+FONT_UI_FAMILIES = ("Segoe UI Variable Text", "Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI")
+FONT_MONO_FAMILY = "'Segoe UI Variable Small', 'Segoe UI Variable', 'Segoe UI', 'Microsoft YaHei UI'"
+
+_TNUM_TAG = QFont.Tag("tnum") if hasattr(QFont, "Tag") else None
 
 VALID_MATERIALS = ("acrylic_clear", "acrylic", "acrylic_deep", "mica", "mica_alt", "solid")
 
@@ -435,8 +442,8 @@ def build_fluent_theme(
 
     if is_dark:
         # Acrylic 表面用更轻盈的内容卡片层，让底层毛玻璃色彩自然渗透；Mica/Solid 用标准 5.1% 卡片层
-        layer_bg = "rgba(255, 255, 255, 0.036)" if is_acrylic else "rgba(255, 255, 255, 0.051)"
-        layer_border = "rgba(255, 255, 255, 0.042)" if is_acrylic else "rgba(0, 0, 0, 0.22)"
+        layer_bg = "rgba(255, 255, 255, 0.045)" if is_acrylic else "rgba(255, 255, 255, 0.051)"
+        layer_border = "rgba(255, 255, 255, 0.065)" if is_acrylic else "rgba(0, 0, 0, 0.22)"
         return FluentTheme(
             is_dark=True,
             mode_setting=norm_mode,
@@ -498,13 +505,13 @@ def build_fluent_theme(
             text_primary="#FFFFFF",
             text_secondary="rgba(255, 255, 255, 0.77)",
             text_tertiary="rgba(255, 255, 255, 0.54)",
-            text_muted_idle="rgba(255, 255, 255, 0.40)",
+            text_muted_idle="rgba(255, 255, 255, 0.62)",
             error_text_hex="#FF99A4",  # WinUI 3 SystemFillColorCritical (Dark)
             icon_normal=QColor(255, 255, 255, 224),
             icon_hover=QColor(255, 255, 255, 255),
-            icon_muted=QColor(255, 255, 255, 96),
+            icon_muted=QColor(255, 255, 255, 168),
             icon_pin_active=indicator_q,
-            icon_pin_muted=QColor(indicator_q.red(), indicator_q.green(), indicator_q.blue(), 196),
+            icon_pin_muted=QColor(indicator_q.red(), indicator_q.green(), indicator_q.blue(), 225),
             row_hover_bg="rgba(255, 255, 255, 0.061)",
             row_drag_bg="rgba(255, 255, 255, 0.105)",
             row_drag_border=_rgba_css(indicator_rgb, 0.55),
@@ -609,13 +616,13 @@ def build_fluent_theme(
         text_primary="rgba(0, 0, 0, 0.895)",
         text_secondary="rgba(0, 0, 0, 0.620)",
         text_tertiary="rgba(0, 0, 0, 0.447)",
-        text_muted_idle="rgba(0, 0, 0, 0.380)",
+        text_muted_idle="rgba(0, 0, 0, 0.620)",
         error_text_hex="#C42B1C",  # WinUI 3 SystemFillColorCritical (Light)
         icon_normal=QColor(0, 0, 0, 218),
         icon_hover=QColor(0, 0, 0, 255),
-        icon_muted=QColor(0, 0, 0, 96),
+        icon_muted=QColor(0, 0, 0, 168),
         icon_pin_active=indicator_q,
-        icon_pin_muted=QColor(indicator_q.red(), indicator_q.green(), indicator_q.blue(), 200),
+        icon_pin_muted=QColor(indicator_q.red(), indicator_q.green(), indicator_q.blue(), 228),
         row_hover_bg="rgba(0, 0, 0, 0.037)",
         row_drag_bg="rgba(255, 255, 255, 0.86)",
         row_drag_border=_rgba_css(indicator_rgb, 0.60),
@@ -657,9 +664,29 @@ def build_fluent_theme(
     )
 
 
+def _win11_families_for(pixel_size: int, weight: QFont.Weight) -> list[str]:
+    """按 Windows 11 / WinUI 3 光学字号（Small ≤12 / Text 13–19 / Display ≥20）与字重选择 Segoe UI Variable 字体栈。
+
+    英文/数字/符号优先命中原生 Segoe UI Variable（含独立 Semibold 600 子族），中文由 Microsoft YaHei UI 无缝回退。
+    """
+    is_semibold = QFont.Weight.DemiBold <= weight < QFont.Weight.Bold
+    if pixel_size <= 12:
+        if is_semibold:
+            return ["Segoe UI Variable Small Semibold", "Segoe UI Variable", "Segoe UI Semibold", "Microsoft YaHei UI"]
+        return ["Segoe UI Variable Small", "Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI"]
+    if pixel_size >= 20:
+        if is_semibold:
+            return ["Segoe UI Variable Display Semibold", "Segoe UI Variable", "Segoe UI Semibold", "Microsoft YaHei UI"]
+        return ["Segoe UI Variable Display", "Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI"]
+    if is_semibold:
+        return ["Segoe UI Variable Text Semibold", "Segoe UI Variable", "Segoe UI Semibold", "Microsoft YaHei UI"]
+    return ["Segoe UI Variable Text", "Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI"]
+
+
 def ui_font(point_size: float = 9.0, weight: QFont.Weight = QFont.Normal) -> QFont:
+    approx_px = int(round(point_size * 96.0 / 72.0))
     f = QFont()
-    f.setFamilies(list(FONT_UI_FAMILIES))
+    f.setFamilies(_win11_families_for(approx_px, weight))
     f.setPointSizeF(point_size)
     f.setWeight(weight)
     f.setHintingPreference(QFont.PreferDefaultHinting)
@@ -667,12 +694,28 @@ def ui_font(point_size: float = 9.0, weight: QFont.Weight = QFont.Normal) -> QFo
 
 
 def make_ui_font(pixel_size: int, weight: QFont.Weight = QFont.Normal) -> QFont:
-    """按整数像素字号构造 Windows 11 清晰中英混排字体，避免 100% DPI 下小数 pt 发虚或 CJK 回退失真。"""
+    """按 Windows 11 Fluent 规范构造整数像素字体：Segoe UI Variable 光学字号优先 + Microsoft YaHei UI 中文回退。"""
+    px = max(9, int(pixel_size))
     f = QFont()
-    f.setFamilies(list(FONT_UI_FAMILIES))
-    f.setPixelSize(max(9, int(pixel_size)))
+    f.setFamilies(_win11_families_for(px, weight))
+    f.setPixelSize(px)
     f.setWeight(weight)
     f.setHintingPreference(QFont.PreferDefaultHinting)
+    return f
+
+
+def make_metric_font(pixel_size: int, weight: QFont.Weight = QFont.Normal) -> QFont:
+    """行情数字专用字体：Windows 11 Segoe UI Variable + OpenType 等宽数字（tnum）。
+
+    Segoe UI Variable 默认使用比例数字，刷新时「1」「8」「0」宽度不同会造成涨跌幅与价格左右抖动；
+    通过 QFont.Tag("tnum") 开启等宽数字后，所有数值列精确纵向对齐。
+    """
+    f = make_ui_font(pixel_size, weight)
+    if _TNUM_TAG is not None:
+        try:
+            f.setFeature(_TNUM_TAG, 1)
+        except Exception:
+            pass
     return f
 
 
@@ -684,8 +727,8 @@ def tooltip_qss(theme: FluentTheme) -> str:
             border: 1px solid {theme.tooltip_border};
             border-radius: 4px;
             padding: 5px 9px;
-            font-family: {FONT_UI_FAMILY};
-            font-size: 11px;
+            font-family: {FONT_UI_SMALL_FAMILY};
+            font-size: 12px;
             font-weight: 400;
         }}
     """
@@ -700,16 +743,22 @@ def menu_qss(theme: FluentTheme) -> str:
             border-radius: 8px;
             padding: 4px;
             font-family: {FONT_UI_FAMILY};
-            font-size: 12px;
+            font-size: 14px;
+            font-weight: 400;
         }}
         QMenu::item {{
-            padding: 5px 20px 5px 12px;
+            min-height: 28px;
+            padding: 3px 22px 3px 12px;
             border-radius: 4px;
             margin: 1px 0px;
         }}
         QMenu::item:selected {{
             background-color: {theme.tile_hover_bg};
             color: {theme.text_primary};
+        }}
+        QMenu::item:disabled {{
+            color: {theme.text_tertiary};
+            background-color: transparent;
         }}
         QMenu::indicator {{
             width: 14px;
@@ -774,7 +823,8 @@ def scrollbar_qss(theme: FluentTheme, width: int = 4) -> str:
     """
 
 
-def fluent_primary_btn_qss(theme: FluentTheme, height_px: int = 28, font_px: int = 12) -> str:
+def fluent_primary_btn_qss(theme: FluentTheme, height_px: int = 32, font_px: int = 14) -> str:
+    fam = FONT_UI_SMALL_SEMIBOLD_FAMILY if font_px <= 12 else FONT_UI_SEMIBOLD_FAMILY
     return f"""
         QPushButton {{
             color: {theme.text_on_accent};
@@ -783,7 +833,7 @@ def fluent_primary_btn_qss(theme: FluentTheme, height_px: int = 28, font_px: int
             border-radius: 4px;
             padding: 0 14px;
             min-height: {height_px}px;
-            font-family: {FONT_UI_FAMILY};
+            font-family: {fam};
             font-size: {font_px}px;
             font-weight: 600;
         }}
@@ -796,7 +846,8 @@ def fluent_primary_btn_qss(theme: FluentTheme, height_px: int = 28, font_px: int
     """
 
 
-def fluent_secondary_btn_qss(theme: FluentTheme, height_px: int = 28, font_px: int = 12) -> str:
+def fluent_secondary_btn_qss(theme: FluentTheme, height_px: int = 32, font_px: int = 14) -> str:
+    fam = FONT_UI_SMALL_FAMILY if font_px <= 12 else FONT_UI_FAMILY
     top_or_bot = (
         f"border-top-color: {theme.control_border_accent_edge};"
         if theme.is_dark
@@ -811,8 +862,9 @@ def fluent_secondary_btn_qss(theme: FluentTheme, height_px: int = 28, font_px: i
             border-radius: 4px;
             padding: 0 12px;
             min-height: {height_px}px;
-            font-family: {FONT_UI_FAMILY};
+            font-family: {fam};
             font-size: {font_px}px;
+            font-weight: 400;
         }}
         QPushButton:hover {{
             background-color: {theme.control_hover};
@@ -824,7 +876,8 @@ def fluent_secondary_btn_qss(theme: FluentTheme, height_px: int = 28, font_px: i
     """
 
 
-def fluent_input_qss(theme: FluentTheme, font_px: int = 12, pill: bool = False, height_px: int = 34) -> str:
+def fluent_input_qss(theme: FluentTheme, font_px: int = 14, pill: bool = False, height_px: int = 34) -> str:
+    fam = FONT_UI_SMALL_FAMILY if font_px <= 12 else FONT_UI_FAMILY
     if pill:
         rad = max(12, height_px // 2)
         return f"""
@@ -836,7 +889,7 @@ def fluent_input_qss(theme: FluentTheme, font_px: int = 12, pill: bool = False, 
                 color: {theme.text_primary};
                 selection-background-color: {theme.selected_text_bg};
                 selection-color: {theme.selected_text_fg};
-                font-family: {FONT_UI_FAMILY};
+                font-family: {fam};
                 font-size: {font_px}px;
             }}
             QLineEdit:hover {{
@@ -857,7 +910,7 @@ def fluent_input_qss(theme: FluentTheme, font_px: int = 12, pill: bool = False, 
             color: {theme.text_primary};
             selection-background-color: {theme.selected_text_bg};
             selection-color: {theme.selected_text_fg};
-            font-family: {FONT_UI_FAMILY};
+            font-family: {fam};
             font-size: {font_px}px;
         }}
         QLineEdit:hover {{
@@ -878,7 +931,8 @@ def apply_app_theme(theme: FluentTheme) -> None:
     qss = tooltip_qss(theme)
     if app.styleSheet() != qss:
         app.setStyleSheet(qss)
-    QToolTip.setFont(make_ui_font(11, QFont.Normal))
+    app.setFont(make_ui_font(14, QFont.Normal))
+    QToolTip.setFont(make_ui_font(12, QFont.Normal))
     pal = app.palette()
     pal.setColor(QPalette.Highlight, QColor(theme.selected_text_bg))
     pal.setColor(QPalette.HighlightedText, QColor(theme.selected_text_fg))
